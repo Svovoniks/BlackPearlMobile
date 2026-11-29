@@ -56,15 +56,13 @@ void main() {
       expect(miniCorner(middle.shift(const Offset(-50, 100)), phone, const Offset(0, -3000)), Alignment.topLeft);
     });
 
-    test('thrown off a side, or mostly past one, closes the video; otherwise it stays', () {
+    test('dragged past an edge, stays on screen and clear of the system bars', () {
       final rect = Rect.fromLTWH(200, 600, 180, 100);
-      expect(miniThrownAway(rect, phone, Offset.zero), isNull);
-      expect(miniThrownAway(rect.shift(const Offset(100, 0)), phone, Offset.zero), isTrue);
-      expect(miniThrownAway(rect.shift(const Offset(-280, 0)), phone, Offset.zero), isFalse);
-      expect(miniThrownAway(rect, phone, const Offset(2400, 200)), isTrue);
-      expect(miniThrownAway(rect, phone, const Offset(-2400, 0)), isFalse);
-      // A fast throw mostly up or down moves it to another corner instead.
-      expect(miniThrownAway(rect, phone, const Offset(1800, -2600)), isNull);
+      expect(miniKeptOnScreen(rect, phone, bars), rect);
+      expect(miniKeptOnScreen(rect.shift(const Offset(300, 0)), phone, bars), Rect.fromLTWH(phone.width - 180, 600, 180, 100));
+      expect(miniKeptOnScreen(rect.shift(const Offset(-400, 0)), phone, bars), Rect.fromLTWH(0, 600, 180, 100));
+      expect(miniKeptOnScreen(rect.shift(const Offset(0, -700)), phone, bars).top, bars.top);
+      expect(miniKeptOnScreen(rect.shift(const Offset(0, 900)), phone, bars).bottom, phone.height - bars.bottom);
     });
   });
 

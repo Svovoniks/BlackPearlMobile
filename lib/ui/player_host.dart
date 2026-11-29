@@ -74,8 +74,8 @@ class PlayerRouteObserver extends NavigatorObserver {
 /// The phone's own player, above every page of the app (MaterialApp's builder). Opened, it fills the screen as a page
 /// of its own (PlayerScreen); swiped down, or left with Back, it shrinks to a small window in a corner that plays on
 /// while the user browses, as YouTube's player does. A tap on the window opens the player again; dragged, it moves to
-/// another corner; thrown off a side, or its ✕, closes the video. Leaving the app while the window plays moves the video
-/// to picture in picture, as from the player.
+/// another corner, staying on screen; its ✕ closes the video. Leaving the app while the window plays moves the video to
+/// picture in picture, as from the player.
 class PlayerHost extends StatefulWidget {
   const PlayerHost({super.key, required this.navigator, required this.observer, required this.child});
   final GlobalKey<NavigatorState> navigator;
@@ -128,8 +128,6 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
   // section button and the play buttons at the ends of rows are on the right.
   Alignment _corner = Alignment.bottomLeft;
   Rect? _dragged;
-  // Thrown off a side: where it goes before the video closes.
-  Rect? _thrownTo;
 
   // The system bars' room, as last seen with the bars showing: the full-screen player hides them, and still needs to know
   // where the small window will be.
@@ -298,7 +296,6 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
     if (session == null) return;
     _leaveMini();
     _session = null;
-    _thrownTo = null;
     _dragged = null;
     if (mounted) setState(() => _mini = false);
     final route = session.route;
@@ -467,13 +464,23 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
     return width > 0 && height > 0 ? width / height : 16 / 9;
   }
 
-  Rect _windowRect(Size screen) => _thrownTo ?? _dragged ?? miniRectFor(screen, _aspect);
+  Rect _windowRect(Size screen) => _dragged ?? miniRectFor(screen, _aspect);
 
-  void _dragStart(DragStartDetails details) => setState(() => _dragged = _windowRect(MediaQuery.sizeOf(context)));
+  void _dragStart(DragStartDetails details) {
+    final screen = MediaQuery.sizeOf(context);
+    final rect = _windowRect(screen);
+    _held = details.globalPosition - rect.topLeft;
+    setState(() => _dragged = rect);
+  }
+
+  // Where the finger holds the window, from its top left: it moves with the finger, but not off the screen.
+  Offset _held = Offset.zero;
 
   void _dragUpdate(DragUpdateDetails details) {
     final dragged = _dragged;
-    if (dragged != null) setState(() => _dragged = dragged.shift(details.delta));
+    if (dragged == null) return;
+    final place = (details.globalPosition - _held) & dragged.size;
+    setState(() => _dragged = miniKeptOnScreen(place, MediaQuery.sizeOf(context), _bars));
   }
 
   void _dragEnd(DragEndDetails details) {
@@ -481,21 +488,10 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
     if (dragged == null) return;
     final screen = MediaQuery.sizeOf(context);
     final velocity = details.velocity.pixelsPerSecond;
-    final away = miniThrownAway(dragged, screen, velocity);
     setState(() {
       _dragged = null;
-      if (away != null) {
-        _thrownTo = dragged.shift(Offset(away ? screen.width - dragged.left + 24 : -dragged.right - 24, 0));
-      } else {
-        _corner = miniCorner(dragged, screen, velocity);
-      }
+      _corner = miniCorner(dragged, screen, velocity);
     });
-  }
-
-  void _settled() {
-    if (_thrownTo == null) return;
-    _thrownTo = null;
-    unawaited(close());
   }
 
   @override
@@ -519,7 +515,6 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
               rect: _windowRect(view.size),
               duration: _dragged != null ? Duration.zero : const Duration(milliseconds: 220),
               curve: Curves.easeOutCubic,
-              onEnd: _settled,
               child: IgnorePointer(
                 ignoring: hidden,
                 child: AnimatedOpacity(
@@ -579,14 +574,13 @@ Alignment miniCorner(Rect rect, Size screen, Offset velocity) {
   return Alignment(aim.dx < screen.width / 2 ? -1 : 1, aim.dy < screen.height / 2 ? -1 : 1);
 }
 
-/// Whether a small window let go at [rect] with [velocity] was thrown off a side, which closes the video: true off the
-/// right, false off the left, null when it stays. Over a third of it past the edge, or a fast throw sideways.
+/// Where a small window dragged to [rect] shows on a [screen] with [bars]: there, moved back inside the screen and clear
+/// of the system bars if any of it is past them, so it can't be dragged or thrown off the screen.
 @visibleForTesting
-bool? miniThrownAway(Rect rect, Size screen, Offset velocity) {
-  if (rect.left < -rect.width / 3) return false;
-  if (rect.right > screen.width + rect.width / 3) return true;
-  if (velocity.dx.abs() > 1600 && velocity.dx.abs() > velocity.dy.abs() * 1.5) return velocity.dx > 0;
-  return null;
+Rect miniKeptOnScreen(Rect rect, Size screen, EdgeInsets bars) {
+  final left = rect.left.clamp(bars.left, math.max(bars.left, screen.width - bars.right - rect.width)).toDouble();
+  final top = rect.top.clamp(bars.top, math.max(bars.top, screen.height - bars.bottom - rect.height)).toDouble();
+  return Offset(left, top) & rect.size;
 }
 
 /// The small window: the video with Play/Pause, ✕ to close it, and how far it got along the bottom.
