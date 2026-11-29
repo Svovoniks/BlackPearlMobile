@@ -65,6 +65,9 @@ Type on its stdin:
 | --- | --- | --- |
 | `--video <file>` | required | the real video every playable entry plays |
 | `--conversion <folder>` | | a watch that asks for a conversion gets this one instead of the file: `stream.ts` (the whole video as one piece, converted as BlackPearl does, with `-copyts` and `-output_ts_offset 10`) and `subtitles.json`, the file's subtitle tracks in order as `{language, title, codec, default, burn, file}`; tracks with `burn` false are read as `subtitle/<stream id>/<index>` from `file` (SubRip or ASS, timed from the start of the video). The first track is shown unless the watch asks for another (`subtitle`, `-1` for none) |
+| `--convert` | off | convert while the phone watches, as BlackPearl does (`StreamConverter`): a watch asking for a conversion (`1080p`, `720p`, `480p`, or `auto` away from home) gets a stream of 4-second MPEG-TS pieces, each starting with a keyframe, which ffmpeg converts from the piece the phone asks for with BlackPearl's arguments. A piece still converting is waited for up to 5 s, then answered `busy`. As on the PC, a new watch drops the phone's earlier conversion, so its pieces are then `gone`. The log shows when each run starts (`media: convert`) and how long its first piece took. No subtitle tracks; the audio is the file's first track |
+| `--ffmpeg <path>` | `ffmpeg` | the ffmpeg `--convert` runs; `ffprobe` beside it reads the video's height and start |
+| `--encoder <name>` | `libx264` | `--convert`'s encoder: `libx264`, `h264_nvenc`, `h264_qsv` or `h264_amf`, with BlackPearl's settings for each |
 | `--port <n>` | 8790 | room server port; 0 picks a free one |
 | `--bind <address>` | 127.0.0.1 | where the room server and home-network socket listen; `0.0.0.0` for a real phone on the network (Windows Firewall will ask) |
 | `--public-url <url>` | `http://10.0.2.2:<port>` | the room server as the phone reaches it, put in the pairing link; for a real phone, `http://<this PC's address>:<port>` |
@@ -109,7 +112,7 @@ server and through the home-network socket. The video is `$STANDIN_VIDEO`, else 
 
 ## Not covered
 
-- Conversions (`kind: "hls"`, `stream/<id>/<piece>` reads get `gone`), `listen`/`sound`/`clock` (Sound on the phone):
+- Conversions without `--convert` or `--conversion` (`kind: "hls"`, `stream/<id>/<piece>` reads get `gone`), `listen`/`sound`/`clock` (Sound on the phone):
   the stand-in offers neither, so the app never asks.
 - The room server's message rate limits; on the home-network socket, the per-address limit of 4 unproven connections
   and eviction, the 6-hour cap and the 256 KiB / 8 KiB size limits (only 8 connections, the 10 s greeting and the

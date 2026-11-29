@@ -10,6 +10,7 @@ import { Log } from './lib/log.js';
 import { RoomServer } from './lib/room-server.js';
 import { Store } from './lib/store.js';
 import { openConversion, openVideo } from './lib/video.js';
+import { probe } from './lib/converter.js';
 import { Library } from './lib/library.js';
 import { StandinPc, allFeatures, defaultFeatures } from './lib/standin-pc.js';
 import { LanListener } from './lib/lan.js';
@@ -21,6 +22,9 @@ const usage = `Usage: node index.js --video <file> [options]
   --video <file>          the real video every playable library entry plays (read only)
   --conversion <folder>   answer a watch that asks for a conversion with this one: stream.ts (one piece) and
                           subtitles.json, a list of {language, title, codec, burn, file}; see README.md
+  --convert               convert while the phone watches, as BlackPearl does: 4-second pieces from the one the
+                          phone asks for, with ffmpeg (--ffmpeg <path>, default ffmpeg on PATH; ffprobe beside it)
+  --encoder <name>        the encoder --convert uses: libx264 (default), h264_nvenc, h264_qsv or h264_amf
   --port <n>              room server port (default 8790; 0 picks a free one)
   --bind <address>        where the room server and the home-network socket listen (default 127.0.0.1;
                           0.0.0.0 to let a real phone on the network in)
@@ -49,6 +53,9 @@ try {
     options: {
       video: { type: 'string' },
       conversion: { type: 'string' },
+      convert: { type: 'boolean', default: false },
+      ffmpeg: { type: 'string', default: 'ffmpeg' },
+      encoder: { type: 'string', default: 'libx264' },
       port: { type: 'string', default: '8790' },
       bind: { type: 'string', default: '127.0.0.1' },
       'public-url': { type: 'string' },
@@ -120,7 +127,18 @@ if (options.conversion) {
     process.exit(1);
   }
 }
+let live = null;
+if (options.convert) {
+  try {
+    const probed = await probe(options.ffmpeg, resolve(options.video));
+    live = { ffmpeg: options.ffmpeg, path: resolve(options.video), durationMs: probed.durationMs ?? video.durationMs, originSeconds: probed.originSeconds, sourceHeight: probed.height, encoder: options.encoder };
+  } catch (error) {
+    console.error(`Can't convert the video: ${error.message}`);
+    process.exit(1);
+  }
+}
 const library = new Library({ video, store, conversion });
+if (live) library.sourceHeight = live.sourceHeight;
 const pc = new StandinPc({
   store,
   library,
@@ -134,6 +152,7 @@ const pc = new StandinPc({
   loadingMs: Number(options['loading-ms']) || 0,
   logReads: options['log-reads'],
   highWater: Math.max(16 * 1024, Number(options['high-water']) || 1024 * 1024),
+  live,
 });
 log.write('pc', 'video', { path: video.path, bytes: video.size, durationMs: video.durationMs ?? 'unknown', extension: video.extension });
 log.write('pc', 'identity', { name: pc.name, pcId: pc.pcId, pairedPhones: Object.keys(store.data.phones).length, state: store.path, features: features.join(',') });

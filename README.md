@@ -55,7 +55,13 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   BlackPearl 0.3.169 or later): text subtitles come as a file the player draws, and turn on and off at once; picture
   subtitles, and styled ones with fonts of their own, the PC draws into the picture, so picking them converts the video
   again from where it is. Another quality, a recovery or the next episode opens on the
-  player already on screen, which shows what it is waiting for. Each video opens in its own shape, sideways for a wide
+  player already on screen, which shows what it is waiting for. Another conversion of a video that plays (a quality,
+  audio track or subtitles) doesn't interrupt it: the old stream plays on while the proxy reads the new one's first two
+  pieces (libmpv reads them to learn what it holds) and the piece just ahead, then the new one opens at that piece's
+  start just before the old one gets there, with the last picture held over the player until the new one shows its
+  own. A paused video and a recovery open where the video is, as before; so does a playing one whose new pieces can't
+  be read in time, or that switches to the file itself, behind the held picture. The proxy stops reading a range once
+  the player hangs up on it. Each video opens in its own shape, sideways for a wide
   one and upright for a tall one (from the size its file gives, turned and stretched as the file says), and keeps it
   however the phone is held; Settings › Turn the player with the phone makes the player turn with the phone instead.
 - **Queues.** The PC's saved queues (its Queues page) are in the Library's Queues section: each opens its videos in order, with Play

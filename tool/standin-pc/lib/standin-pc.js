@@ -8,6 +8,7 @@ import { isLanSession, parseSignal, pcIdOf, randomHex, signedSignal, verify } fr
 import { short } from './log.js';
 import { conversionStreamId, LibraryError } from './library.js';
 import { MediaServer, ReadError } from './media.js';
+import { Converter } from './converter.js';
 import { makePicture } from './jpeg.js';
 
 const { PeerConnection } = nodeDataChannel;
@@ -35,8 +36,12 @@ export class StandinPc {
    * @param {boolean} [options.logReads]
    * @param {number} [options.highWater] media-v1 send-buffer high-water mark in bytes
    */
-  constructor({ store, library, video, log, roomUrl, publicUrl, name, features = defaultFeatures, extraCandidateHost = '10.0.2.2', loadingMs = 0, logReads = false, highWater = 1024 * 1024 }) {
+  constructor({ store, library, video, log, roomUrl, publicUrl, name, features = defaultFeatures, extraCandidateHost = '10.0.2.2', loadingMs = 0, logReads = false, highWater = 1024 * 1024, live = null }) {
     this.store = store;
+    /** `--convert`: what conversions start from ({ffmpeg, path, durationMs, originSeconds, sourceHeight, encoder}), or null. */
+    this.live = live;
+    /** Phone → its conversion made while it watches. */
+    this.converters = new Map();
     this.library = library;
     this.video = video;
     this.log = log;
@@ -435,6 +440,7 @@ export class StandinPc {
         return session.greeted && (!session.pairing || session.pairedPhoneId) ? this.onLibrary(session, message) : undefined;
       case 'stream-stop':
         session.stream = null;
+        this.dropConversion(session);
         return;
       default:
         return; // Unknown types are ignored.
@@ -705,7 +711,9 @@ export class StandinPc {
           this.send(session, { type: 'queues', request, queues: library.queueList(this.state.media ? this.state.queue : null) });
           break;
         case 'watch': {
-          const stream = library.watch(message);
+          // As BlackPearl: the phone's earlier stream (and its conversion) goes as soon as it asks for another.
+          this.dropConversion(session);
+          const stream = library.watch(message, this.live ? (quality) => this.startConversion(session, quality) : null);
           if (message.takeOver === true && this.state.media && this.state.mediaId === stream.id) {
             this.stopPlayer();
             this.log.write('pc', 'the video went on to the phone', { id: stream.id });
@@ -750,8 +758,35 @@ export class StandinPc {
   // ---------------------------------------------------------------------------------------------------------------
   // media-v1 resources
 
+  /** A conversion made while the phone watches (`--convert`), at `quality`, replacing the phone's earlier one. */
+  startConversion(session, quality) {
+    this.dropConversion(session);
+    const converter = new Converter({ ...this.live, quality, log: (event, fields) => this.log.write('media', event, fields) });
+    this.converters.set(this.phoneOf(session), converter);
+    return converter;
+  }
+
+  dropConversion(session) {
+    const key = this.phoneOf(session);
+    this.converters.get(key)?.dispose();
+    this.converters.delete(key);
+  }
+
+  phoneOf(session) {
+    return session.pairedPhoneId ?? session.label;
+  }
+
   async resolveResource(session, resource) {
     const parts = resource.split('/');
+    const live = this.converters.get(this.phoneOf(session));
+    if (this.live && parts[0] === 'stream' && parts.length === 3) {
+      const index = Number(parts[2]);
+      if (!live || live.id !== parts[1]) throw new ReadError('gone', 'The PC has no such stream.', live ? 'other-stream' : 'no-video');
+      if (!Number.isInteger(index) || index < 0 || index >= live.segments) throw new ReadError('gone', 'The PC has no such piece.', 'no-such-piece');
+      const piece = await live.piece(index);
+      if (!piece) throw new ReadError('busy', 'That part of the stream is still being converted.');
+      return { length: piece.length, read: async (offset, count) => piece.subarray(offset, offset + count) };
+    }
     if (parts[0] === 'file' && parts.length === 2) {
       if (!session.stream) throw new ReadError('gone', 'The phone isn\'t watching anything from this PC.', 'no-video');
       if (session.stream.id !== parts[1]) throw new ReadError('gone', 'That isn\'t the video the phone is watching.', 'other-video');

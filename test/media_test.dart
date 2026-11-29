@@ -8,62 +8,7 @@ import 'package:blackpearl_mobile/playback/media_proxy.dart';
 import 'package:blackpearl_mobile/protocol/library.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// A frame as PHONE-REMOTE.md lays it out: id, offset in the reply, reply length, reserved, resource length, data.
-Uint8List frame(int id, int offset, int total, int resourceLength, List<int> data) {
-  final bytes = Uint8List(24 + data.length);
-  ByteData.sublistView(bytes)
-    ..setUint32(0, id, Endian.little)
-    ..setInt32(4, offset, Endian.little)
-    ..setInt32(8, total, Endian.little)
-    ..setInt32(12, 0, Endian.little)
-    ..setInt64(16, resourceLength, Endian.little);
-  bytes.setRange(24, bytes.length, data);
-  return bytes;
-}
-
-/// A PC that answers reads from in-memory resources, in frames of [frameBytes], as the desktop app does.
-class FakePc {
-  FakePc(this.resources, {this.frameBytes = 16384, this.busyFirst = 0, this.busyPrefix = 'stream/'});
-  final Map<String, Uint8List> resources;
-  final int frameBytes;
-
-  /// How many reads of a resource starting with [busyPrefix] are answered `busy` before it is ready.
-  int busyFirst;
-  final String busyPrefix;
-  final List<Map<String, dynamic>> sent = [];
-  late final MediaReader reader = MediaReader(send: _receive, window: 4);
-
-  void _receive(String text) {
-    final message = jsonDecode(text) as Map<String, dynamic>;
-    sent.add(message);
-    if (message['type'] != 'read') return;
-    final id = message['id'] as int, resource = message['resource'] as String;
-    final offset = message['offset'] as int, count = message['count'] as int;
-    // Answer on a later turn, as the channel would.
-    scheduleMicrotask(() {
-      final bytes = resources[resource];
-      if (bytes == null) {
-        reader.onText(jsonEncode({'type': 'read-error', 'id': id, 'code': 'gone', 'message': 'Not here'}));
-        return;
-      }
-      if (resource.startsWith(busyPrefix) && busyFirst > 0) {
-        busyFirst--;
-        reader.onText(jsonEncode({'type': 'read-error', 'id': id, 'code': 'busy', 'message': 'Converting'}));
-        return;
-      }
-      final start = offset.clamp(0, bytes.length);
-      final reply = bytes.sublist(start, (start + count).clamp(0, bytes.length));
-      var at = 0;
-      do {
-        final size = (reply.length - at).clamp(0, frameBytes);
-        reader.onBinary(frame(id, at, reply.length, bytes.length, reply.sublist(at, at + size)));
-        at += size;
-      } while (at < reply.length);
-    });
-  }
-}
-
-Uint8List pattern(int length) => Uint8List.fromList(List.generate(length, (i) => (i * 31) % 251));
+import 'fake_pc.dart';
 
 void main() {
   group('media channel', () {
@@ -224,6 +169,73 @@ void main() {
       final uri = await proxy.open(const StreamInfo(id: 'v', title: 'V', hls: false, resource: 'file/v', length: 10));
       proxy.close(uri);
       expect((await get(uri)).$1, 404);
+    });
+
+    test('a player that hangs up stops the reads it asked for', () async {
+      final pc = FakePc({'file/v': pattern(30000000)});
+      final proxy = MediaProxy(reader: () => pc.reader, chunk: 262144, ahead: 6);
+      addTearDown(proxy.dispose);
+      final uri = await proxy.open(const StreamInfo(id: 'v', title: 'V', hls: false, resource: 'file/v', length: 30000000, extension: '.mkv'));
+      // As libmpv does on a seek or another stream: asks for the rest of the file, takes a little and hangs up.
+      final socket = await Socket.connect(InternetAddress.loopbackIPv4, uri.port);
+      socket.write('GET ${uri.path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\n\r\n');
+      var received = 0;
+      final some = Completer<void>();
+      final subscription = socket.listen((data) {
+        received += data.length;
+        if (received > 1000000 && !some.isCompleted) some.complete();
+      });
+      await some.future;
+      await subscription.cancel();
+      socket.destroy();
+      final asked = pc.sent.where((m) => m['type'] == 'read').length;
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      final reads = pc.sent.where((m) => m['type'] == 'read').length;
+      // Reads already on their way may finish; no new ones start. Before, the proxy read all 115 of the 30 MB.
+      expect(reads - asked, lessThanOrEqualTo(6));
+      expect(reads, lessThan(20));
+    });
+
+    test('a piece read ahead is answered without reading it again, and so is one the player read whole', () async {
+      final pieces = {for (var i = 0; i < 4; i++) 'stream/s1/$i': pattern(300000 + i)};
+      final pc = FakePc(pieces, busyFirst: 1);
+      final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000);
+      addTearDown(proxy.dispose);
+      final uri = await proxy.open(const StreamInfo(id: 'v', title: 'V', hls: true, streamId: 's1', segments: 4, segmentMs: 4000, durationMs: 16000));
+      expect(await proxy.prefetch(uri, 2), isTrue, reason: 'past a PC still converting it');
+      expect(proxy.hasPiece(uri, 2), isTrue);
+      int reads() => pc.sent.where((m) => m['type'] == 'read').length;
+      final before = reads();
+      final (status, headers, body) = await get(uri.resolve('p/2.ts'));
+      expect(status, 200);
+      expect(headers['content-length'], '300002');
+      expect(body, pieces['stream/s1/2']);
+      final (partial, range, tail) = await get(uri.resolve('p/2.ts'), range: 'bytes=300000-');
+      expect(partial, 206);
+      expect(range['content-range'], 'bytes 300000-300001/300002');
+      expect(tail, pieces['stream/s1/2']!.sublist(300000));
+      expect(reads(), before, reason: 'answered from the piece read ahead');
+
+      // The player reads piece 1 itself; asked for it again, as libmpv does when it opens the stream again there, the
+      // proxy has it.
+      expect((await get(uri.resolve('p/1.ts'))).$3, pieces['stream/s1/1']);
+      final afterRead = reads();
+      expect((await get(uri.resolve('p/1.ts'))).$3, pieces['stream/s1/1']);
+      expect(reads(), afterRead);
+
+      // A piece the PC no longer has isn't kept; another stream's pieces go when it closes.
+      expect(await proxy.prefetch(uri, 3), isTrue);
+      expect(await proxy.prefetch(uri.resolve('../ffff/index.m3u8'), 0), isFalse);
+      proxy.close(uri);
+      expect(proxy.hasPiece(uri, 2), isFalse);
+      expect(await proxy.prefetch(uri, 0), isFalse, reason: 'a closed address reads nothing');
+    });
+
+    test('without a link a piece is not waited for: the player reads it itself', () async {
+      final proxy = MediaProxy(reader: () => null);
+      addTearDown(proxy.dispose);
+      final uri = await proxy.open(const StreamInfo(id: 'v', title: 'V', hls: true, streamId: 's1', segments: 4, segmentMs: 4000, durationMs: 16000));
+      expect(await proxy.prefetch(uri, 1).timeout(const Duration(seconds: 1)), isFalse);
     });
   });
 

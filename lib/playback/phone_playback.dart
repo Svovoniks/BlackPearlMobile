@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
@@ -45,6 +46,13 @@ class PendingSwitch {
       : track
       ? 'Switching to $audioName…'
       : 'Opening ${episode!.detail ?? episode!.title}…';
+}
+
+/// The picture on screen when another stream of the video started to open, and the shape it is shown at.
+class HeldPicture {
+  const HeldPicture(this.image, this.aspectRatio);
+  final ui.Image image;
+  final double aspectRatio;
 }
 
 /// Adds a conversion's subtitle track sent as a file ([resource]) to [player], and gives libmpv's id for it; null when
@@ -285,6 +293,20 @@ class PhonePlayback extends ChangeNotifier {
       }
       return false;
     }
+    // Another conversion of a video that plays on the screen (another quality, audio track or subtitles): the old stream
+    // plays on until the new one can show a picture where the old one is, then the new one opens there (_switchPoint).
+    Uri? readAhead;
+    int? switchAt;
+    final holding = _player;
+    if (replacing && !_recovering && _stalledAt == null && info.hls && holding != null && holding.state.playing && !holding.state.buffering &&
+        !_inBackground && _positionKnown) {
+      readAhead = await proxy.open(info);
+      switchAt = await _switchPoint(holding, info, readAhead, attempt);
+      if (attempt != _opening || !identical(holding, _player)) {
+        proxy.close(readAhead);
+        return false;
+      }
+    }
     final stalledAt = _stalledAt;
     final playedBeforeStall = _playedBeforeStall;
     _endRecovery();
@@ -311,13 +333,13 @@ class PhonePlayback extends ChangeNotifier {
     // Another stream of the video on screen, which played on while the PC got it ready, starts where the old one is now
     // rather than where it was when it was asked for. (A stalled one, from where it stopped.)
     final old = _player;
-    final start = replacing && stalledAt == null && old != null && _positionKnown ? _positionOf(old) : startAt ?? info.positionMs;
+    final start = switchAt ?? (replacing && stalledAt == null && old != null && _positionKnown ? _positionOf(old) : startAt ?? info.positionMs);
     _openedAt = start;
     _positionKnown = false;
     _tracksApplied = false;
     _defaultSubtitle = null;
     final player = _player ??= _newPlayer();
-    final address = _address = await proxy.open(info);
+    final address = _address = readAhead ?? await proxy.open(info);
     _tracks = const Tracks();
     // libmpv drops the subtitle files added to the stream it opened before.
     _subtitleFiles.clear();
@@ -329,7 +351,14 @@ class PhonePlayback extends ChangeNotifier {
     // The trace ends when the new stream first says where it is: libmpv has the file and shows it.
     if (identical(_openTrace, trace)) _awaitingPicture = true;
     await _beforeOpen(player);
-    await player.open(Media(address.toString(), start: start > 0 ? Duration(milliseconds: start) : null), play: play && !_inBackground);
+    // The picture on screen stays until the new stream shows its own, rather than going black while it opens.
+    if (replacing && stalledAt == null && !_recovering && play && !_inBackground) await _holdPicture(player);
+    try {
+      await player.open(Media(address.toString(), start: start > 0 ? Duration(milliseconds: start) : null), play: play && !_inBackground);
+    } catch (_) {
+      _dropHeldPicture();
+      rethrow;
+    }
     _switching = false;
     // Opened paused (another stream of a paused video, or in the background), it may not say where it is until it plays,
     // so that opening isn't timed rather than timed out.
@@ -363,6 +392,157 @@ class PhonePlayback extends ChangeNotifier {
 
   // From asking for another stream until it has opened, the old one running out is not the video's end.
   bool _switching = false;
+
+  // How long before a piece starts the new stream opens there: what it takes to grab the picture on screen and for
+  // libmpv to open a stream whose first pieces are already on the phone and show its first picture (about 0.4 s on an
+  // emulator with the stand-in PC).
+  static const int _switchLeadMs = 400;
+
+  // How far ahead of the old stream the new one aims to open at first: about what converting and reading its first
+  // pieces and the one there takes.
+  static const int _switchAheadMs = 4000;
+
+  // How long the old stream plays on at most while the new one's pieces are read; then the new one opens where the old
+  // one is, as it did before.
+  static const Duration _switchPatience = Duration(seconds: 20);
+
+  // The request whose old stream plays on while the new one's pieces are read: that stream ending meanwhile is nothing
+  // to recover from.
+  int? _holdingFor;
+
+  /// Where another conversion of the video on screen opens: the start of a piece just ahead of where [player] is, once
+  /// the new stream's first pieces (which libmpv reads to learn what it holds) and that piece are on the phone, and
+  /// [player] is [_switchLeadMs] before it. The new stream then shows its first picture where the old one is, with
+  /// nothing to wait for: converted pieces start with a keyframe, so libmpv shows a piece's first picture without
+  /// decoding the one before. Null opens it where the old one is now, as before: the pieces couldn't be read in
+  /// [_switchPatience], or the old stream stopped meanwhile (paused, ran out of data, ended).
+  Future<int?> _switchPoint(Player player, StreamInfo info, Uri address, int attempt) async {
+    final segment = info.segmentMs;
+    if (segment <= 0 || info.segments < 2) return null;
+    bool stale() => attempt != _opening || !identical(player, _player);
+    bool stopped() => !player.state.playing || player.state.buffering || player.state.completed;
+    final deadline = DateTime.now().add(_switchPatience);
+    _holdingFor = attempt;
+    // Positions as they come wake the waits below.
+    final moved = StreamController<void>.broadcast();
+    final listening = player.stream.position.listen((_) => moved.add(null));
+    Future<void> nextChange(Duration limit) => moved.stream.first.timeout(limit, onTimeout: () {});
+    try {
+      // libmpv reads a conversion's first two pieces to learn what it holds, whatever the place it opens at.
+      final probe = Future.wait([proxy.prefetch(address, 0), proxy.prefetch(address, 1)]).then((both) => both.every((each) => each));
+      final reads = <int, Future<bool>>{};
+      // A piece, and the one after it: the PC converts them one after the other, so a piece the old stream gets to before
+      // it is here is followed soon by the next.
+      Future<bool> read(int piece) {
+        for (final each in [piece, piece + 1]) {
+          if (each < info.segments) reads[each] ??= proxy.prefetch(address, each);
+        }
+        return reads[piece]!;
+      }
+
+      int ahead() => ((_positionOf(player) + _switchAheadMs) / segment).ceil();
+      var piece = ahead();
+      // A seek back took the old stream far from the piece.
+      bool far() => piece * segment - _positionOf(player) > _switchAheadMs + segment;
+      while (true) {
+        if (stale() || stopped() || DateTime.now().isAfter(deadline)) return null;
+        // The first piece the old stream is still far enough from; after a seek back, the one ahead of where it is now.
+        final reachable = ((_positionOf(player) + _switchLeadMs) / segment).ceil();
+        if (piece < reachable) {
+          piece = reachable;
+        } else if (far()) {
+          piece = ahead();
+        }
+        if (piece < 1 || piece >= info.segments) return null;
+        final ready = Future.wait([probe, read(piece)]);
+        var done = false, got = false;
+        unawaited(ready.then((both) {
+          done = true;
+          got = both.every((each) => each);
+        }));
+        await Future.any([ready, nextChange(const Duration(milliseconds: 250))]);
+        if (!done) continue;
+        if (!got) return null;
+        // Here: wait until the old stream gets there, unless it already has, or a seek took it elsewhere.
+        final at = piece * segment;
+        while (true) {
+          if (stale() || stopped()) return null;
+          final left = at - _switchLeadMs - _positionOf(player);
+          if (left <= 0 || far()) break;
+          await nextChange(Duration(milliseconds: left.clamp(1, 250)));
+        }
+        // Past it by more than a moment (a seek forward, or a slow phone), or far from it: another piece.
+        if (far() || _positionOf(player) > at - _switchLeadMs + 150) continue;
+        return at;
+      }
+    } finally {
+      if (_holdingFor == attempt) _holdingFor = null;
+      await listening.cancel();
+      await moved.close();
+    }
+  }
+
+  /// The picture shown while another stream of the video on screen opens, in place of the black of a player between
+  /// two files; null when there is none. It goes once the new stream plays.
+  final ValueNotifier<HeldPicture?> heldPicture = ValueNotifier(null);
+  int? _heldFrom;
+  Timer? _heldTimer;
+  DateTime? _heldAt, _sizedAt;
+  (int, int)? _heldSize;
+
+  // Grabs the picture [player] shows. Tests' players have no libmpv, and a picture libmpv can't give is no picture.
+  Future<void> _holdPicture(Player player) async {
+    final native = player.platform;
+    if (native is! NativePlayer) return;
+    final params = player.state.videoParams;
+    final width = params.w ?? player.state.width ?? 0, height = params.h ?? player.state.height ?? 0;
+    if (width <= 0 || height <= 0) return;
+    try {
+      final bytes = await native.screenshot(format: null, synchronized: false).timeout(const Duration(seconds: 1));
+      if (bytes == null || bytes.length < width * height * 4 || bytes.length % height != 0) return;
+      final completer = Completer<ui.Image>();
+      ui.decodeImageFromPixels(bytes, width, height, ui.PixelFormat.bgra8888, completer.complete, rowBytes: bytes.length ~/ height);
+      final image = await completer.future.timeout(const Duration(milliseconds: 400));
+      _dropHeldPicture();
+      final shownWidth = (params.dw ?? width).toDouble(), shownHeight = (params.dh ?? height).toDouble();
+      heldPicture.value = HeldPicture(image, shownWidth / shownHeight);
+      _heldFrom = null;
+      _heldAt = DateTime.now();
+      _sizedAt = null;
+      _heldSize = (width, height);
+      // However the opening goes, the picture doesn't outstay it for long.
+      _heldTimer = Timer(const Duration(seconds: 20), _dropHeldPicture);
+    } catch (_) {}
+  }
+
+  void _dropHeldPicture() {
+    _heldTimer?.cancel();
+    _heldTimer = null;
+    _heldFrom = null;
+    _heldAt = null;
+    _sizedAt = null;
+    _heldSize = null;
+    final held = heldPicture.value;
+    if (held == null) return;
+    heldPicture.value = null;
+    held.image.dispose();
+  }
+
+  // The new stream says where it is: once it moves on from where it started, it shows its own pictures. A picture of
+  // another size makes media_kit size the video surface again and libmpv start its picture again, so the held one stays
+  // a little past that too.
+  void _newPosition(Duration position) {
+    final heldAt = _heldAt;
+    if (heldPicture.value == null || heldAt == null) return;
+    final at = position.inMilliseconds;
+    final from = _heldFrom ??= at;
+    if ((at - from).abs() < 30) return;
+    final now = DateTime.now();
+    final sizedAt = _sizedAt;
+    final settled = sizedAt != null ? now.difference(sizedAt) >= const Duration(milliseconds: 350) : now.difference(heldAt) >= const Duration(seconds: 2);
+    if (!settled) return;
+    _dropHeldPicture();
+  }
 
   // How long the latest opening takes, for crash reports; and whether it has opened and waits for the player to show it.
   PlaybackOpenTrace? _openTrace;
@@ -560,7 +740,7 @@ class PhonePlayback extends ChangeNotifier {
     final player = _player;
     // A read of a stream already replaced (another quality) failing is no news, nor is one while a new stream of the same
     // video is being asked for: the PC lets the old one go before it answers.
-    if (!identical(lost, _stream) || player == null || _stalledAt != null || _phase != PhonePlaybackPhase.playing || _asking > 0 || _handedOver) return;
+    if (!identical(lost, _stream) || player == null || _stalledAt != null || _phase != PhonePlaybackPhase.playing || _asking > 0 || _holdingFor != null || _handedOver) return;
     _stalledAt = _positionOf(player);
     _playedBeforeStall = player.state.playing;
     _lastRefusal = null;
@@ -589,12 +769,18 @@ class PhonePlayback extends ChangeNotifier {
       // Not the old stream's, while another of this video opens: until the new one has said where it is, the player is at
       // the place it opened at (media_kit reports 0:00 meanwhile).
       if (position > Duration.zero && identical(player, _player) && !_switching) {
+        _newPosition(position);
         _positionKnown = true;
         if (_awaitingPicture) {
           _awaitingPicture = false;
           _openTrace?.opened();
         }
       }
+    }));
+    _subscriptions.add(player.stream.videoParams.listen((params) {
+      if ((params.dw ?? 0) <= 0 || heldPicture.value == null || _switching) return;
+      // The same size as the held picture: nothing starts again.
+      _sizedAt = (params.w, params.h) == _heldSize ? DateTime.now().subtract(const Duration(seconds: 1)) : DateTime.now();
     }));
     _subscriptions.add(player.stream.playing.listen((playing) {
       // A pause is a natural moment to save where the phone is.
@@ -1509,6 +1695,7 @@ class PhonePlayback extends ChangeNotifier {
 
   /// Takes the player and its address off this object, to release once nothing shows it.
   (Player, Uri?)? _detachPlayer() {
+    _dropHeldPicture();
     _progressTimer?.cancel();
     _progressTimer = null;
     // The tracks of a video no longer shown.
@@ -1547,6 +1734,7 @@ class PhonePlayback extends ChangeNotifier {
     _upNextTimer?.cancel();
     notice.dispose();
     convertOffer.dispose();
+    heldPicture.dispose();
     pending.dispose();
     upNext.dispose();
     super.dispose();
