@@ -413,7 +413,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   // Back from the player: to the small window, as YouTube's does; a video that failed has nothing to keep.
-  void _back() => playback.phase == PhonePlaybackPhase.failed ? unawaited(_close()) : unawaited(_minimize());
+  // In portrait full screen, Back first takes the video back to the top, as YouTube's does.
+  void _back() {
+    if (playback.phase == PhonePlaybackPhase.failed) return unawaited(_close());
+    if (_centered && _morphing == null) {
+      setState(() => _centered = false);
+      _scheduleHide();
+      return;
+    }
+    unawaited(_minimize());
+  }
 
   Future<void> _continueOnPc() async {
     if (_handing) return;
@@ -1080,9 +1089,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final pending = playback.pending.value;
     final upNext = playback.upNext.value;
     // A wide video held upright, while the player turns with the phone: the video at the top, and the rest under it.
-    // Sideways, the video is full screen; back upright, it is at the top again. The controls kept on screen in portrait
-    // full screen hide again after a while.
-    if (!portrait && _centered) {
+    // Sideways, the video is full screen; back upright, it is at the top again. So is a video that isn't wide, or once the
+    // player no longer turns with the phone, full screen in its own shape. The controls kept on screen in portrait full
+    // screen hide again after a while.
+    if (_centered && (!portrait || !_follows || !_wide)) {
       _centered = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _scheduleHide();
@@ -1473,7 +1483,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                   onVerticalDragStart: (_) => _dragStarted(),
                   onVerticalDragUpdate: (details) => _dragBy(details.delta.dy, onPicture: false),
                   onVerticalDragEnd: (details) => _dragEnded(details.velocity.pixelsPerSecond.dy),
-                  onVerticalDragCancel: () => _dragEnded(0),
                   child: IgnorePointer(ignoring: moving, child: Opacity(opacity: rest, child: _FadeIn(child: panel()))),
                 ),
               ),
