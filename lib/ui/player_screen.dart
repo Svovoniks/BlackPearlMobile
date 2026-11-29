@@ -506,9 +506,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    if (!_playing || _menu != null || _dragging) return;
+    // In portrait full screen, the controls stay on screen.
+    if (!_playing || _menu != null || _dragging || _centered) return;
     _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted || !_playing || _menu != null || _dragging || playback.upNext.value != null) return;
+      if (!mounted || !_playing || _menu != null || _dragging || _centered || playback.upNext.value != null) return;
       setState(() => _controlsShown = false);
     });
   }
@@ -627,10 +628,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     return size.height > size.width;
   }
 
+  // Swiped down below the picture, upright: portrait full screen, the picture in the middle of a black screen with the
+  // full-screen controls kept on it.
+  bool _centered = false;
+
   /// How the player lays the video out now.
   PlayerLayout _layoutOf({required bool portrait}) {
     if (!_follows || !_wide) return PlayerLayout.fullScreen;
-    return portrait ? PlayerLayout.upright : PlayerLayout.fullScreenOfUpright;
+    if (!portrait) return PlayerLayout.fullScreenOfUpright;
+    return _centered ? PlayerLayout.centered : PlayerLayout.upright;
   }
 
   PlayerLayout get _layout => _layoutOf(portrait: _portrait);
@@ -656,9 +662,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   double _pullDistance = 1;
 
   void _scaleStart(ScaleStartDetails details) {
-    _dragDy = 0;
     _pinch = 1;
     _pinching = details.pointerCount > 1;
+    _dragStarted();
+  }
+
+  void _dragStarted() {
+    _dragDy = 0;
     _dragsAway = false;
     _dragAction = null;
   }
@@ -674,11 +684,17 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _pinch = details.scale;
       return;
     }
-    if (_pinching || _controller == null) return;
-    _dragDy += details.focalPointDelta.dy;
+    if (_pinching) return;
+    _dragBy(details.focalPointDelta.dy, onPicture: true);
+  }
+
+  // A finger dragged [dy] further, on the picture or below it (upright, on the title and the dock).
+  void _dragBy(double dy, {required bool onPicture}) {
+    if (_leaving || _morphTimer != null || _controller == null) return;
+    _dragDy += dy;
     // Which way it goes is chosen once it has gone a little way, so a start the other way doesn't decide it.
     if (_dragAction == null && _dragDy.abs() < 8) return;
-    final action = _dragAction ??= playerDrag(_layout, down: _dragDy > 0);
+    final action = _dragAction ??= playerDrag(_layout, down: _dragDy > 0, onPicture: onPicture);
     final height = MediaQuery.sizeOf(context).height;
     switch (action) {
       // Down the player goes toward the small window, which it follows; let go, it goes there or comes back.
@@ -694,8 +710,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           });
         }
         if (_dragsAway) _away.value = (_dragDy / (height * 0.55)).clamp(0.0, 1.0);
-      // The picture goes down toward the middle, grows toward full screen or shrinks back, with the finger.
-      case PlayerDrag.pull || PlayerDrag.grow || PlayerDrag.shrink:
+      // The picture goes down to the middle or back up, or shrinks back from full screen, with the finger.
+      case PlayerDrag.pull || PlayerDrag.center || PlayerDrag.uncenter || PlayerDrag.shrink:
         // A move still springing back or finishing when this drag starts ends where it is: the drag starts its own.
         if (_morphing != null && (_morphing != action || _morph.isAnimating)) {
           _morph.stop();
@@ -711,11 +727,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         }
         // Pulled down, the picture stays under the finger until it is in the middle, and waits there.
         _morph.value = switch (action) {
-          PlayerDrag.pull => _dragDy / _pullDistance,
-          PlayerDrag.shrink => _dragDy / (height * 0.35),
-          _ => -_dragDy / (height * 0.35),
+          PlayerDrag.pull || PlayerDrag.center => _dragDy / _pullDistance,
+          PlayerDrag.uncenter => -_dragDy / _pullDistance,
+          _ => _dragDy / (height * 0.35),
         }.clamp(0.0, 1.0);
-      case PlayerDrag.upNext:
+      // Up to full screen, the picture stays where it is until the phone turns, as in YouTube's.
+      case PlayerDrag.grow || PlayerDrag.upNext || PlayerDrag.none:
         break;
     }
   }
@@ -724,8 +741,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_leaving) return;
     if (_pinching) {
       _pinching = false;
-      // Upright, the picture already fills its strip.
-      if (_pinch > 1.08 && _fit != BoxFit.cover && _uprightShown != true) {
+      // Upright, the picture already fills its strip; in portrait full screen, filling the tall screen would crop most of it.
+      if (_pinch > 1.08 && _fit != BoxFit.cover && _uprightShown != true && !_centered) {
         setState(() => _fit = BoxFit.cover);
         _flash('Zoomed to fill');
       } else if (_pinch < 0.93 && _fit != BoxFit.contain) {
@@ -734,7 +751,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }
       return;
     }
-    final velocity = details.velocity.pixelsPerSecond.dy;
+    _dragEnded(details.velocity.pixelsPerSecond.dy);
+  }
+
+  void _dragEnded(double velocity) {
+    if (_leaving) return;
     final action = _dragAction;
     _dragAction = null;
     if (_dragsAway) {
@@ -746,25 +767,24 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }
       return;
     }
-    if (_morphing case final morphing?) {
+    if (_morphing case final morphing? when morphing == action) {
       if (_morphTimer != null) return;
-      final along = morphing == PlayerDrag.grow ? -velocity : velocity;
+      final along = morphing == PlayerDrag.uncenter ? -velocity : velocity;
       // Far enough or thrown that way, it goes; thrown back, or let go early, it comes back.
-      if (morphing == PlayerDrag.pull) {
-        // Pulled down, the player goes on from where the picture is into the small window, as in YouTube's.
-        if ((_morph.value > 0.25 || along > 700) && along > -300 && widget.miniRect != null) {
-          unawaited(_minimize());
-        } else {
-          _settleMorph();
-        }
-      } else if ((_morph.value > 0.35 || along > 700) && along > -300) {
-        unawaited(_completeMorph(morphing));
-      } else {
+      final goes = (_morph.value > (morphing == PlayerDrag.pull ? 0.25 : 0.35) || along > 700) && along > -300;
+      if (!goes) {
         _settleMorph();
+      } else if (morphing == PlayerDrag.pull) {
+        // Pulled down, the player goes on from where the picture is into the small window, as in YouTube's.
+        widget.miniRect == null ? _settleMorph() : unawaited(_minimize());
+      } else {
+        unawaited(_completeMorph(morphing));
       }
       return;
     }
-    if (action == PlayerDrag.upNext && swipeOf(_dragDy, velocity) == Swipe.up && playback.link.features.contains('queues')) {
+    final swipe = swipeOf(_dragDy, velocity);
+    if (action == PlayerDrag.grow && swipe == Swipe.up) _fullScreen(true);
+    if (action == PlayerDrag.upNext && swipe == Swipe.up && playback.link.features.contains('queues')) {
       _options(PlayerOptionsTab.upNext);
     }
   }
@@ -807,22 +827,38 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     if (!mounted || _morphing != morphing) return;
     switch (morphing) {
-      case PlayerDrag.grow || PlayerDrag.shrink:
-        // The phone turns to the other shape; the picture stays where the drag left it until it has. Should it not turn
-        // (a phone that won't), the picture goes back.
-        _fullScreen(morphing == PlayerDrag.grow);
+      case PlayerDrag.center:
+        setState(() {
+          _centered = true;
+          _endMorph();
+        });
+        // The controls stay on screen with the picture in the middle.
+        _hideTimer?.cancel();
+        if (!_controlsShown) setState(() => _controlsShown = true);
+      case PlayerDrag.uncenter:
+        setState(() {
+          _centered = false;
+          _endMorph();
+        });
+        // Back at the top, the controls hide again after a while.
+        _scheduleHide();
+      case PlayerDrag.shrink:
+        // The phone turns back upright; the picture stays where the drag left it until it has. Should it not turn (a
+        // phone that won't), the picture goes back.
+        _fullScreen(false);
         _morphTimer = Timer(const Duration(milliseconds: 1500), () {
           _morphTimer = null;
           if (mounted && _morphing == morphing) _settleMorph();
         });
-      case PlayerDrag.minimize || PlayerDrag.pull || PlayerDrag.upNext:
+      case PlayerDrag.minimize || PlayerDrag.pull || PlayerDrag.grow || PlayerDrag.upNext || PlayerDrag.none:
         break;
     }
   }
 
   // Full screen, or back upright, for a player that turns with the phone: it keeps that shape until the phone is turned to
-  // match, then turns with it again.
+  // match, then turns with it again. Back upright, the video is at the top again.
   void _fullScreen(bool on) {
+    if (!on) _centered = false;
     unawaited(pip.hold(landscape: on));
     _hideTimer?.cancel();
     if (_controlsShown) setState(() => _controlsShown = false);
@@ -1044,7 +1080,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final pending = playback.pending.value;
     final upNext = playback.upNext.value;
     // A wide video held upright, while the player turns with the phone: the video at the top, and the rest under it.
-    // Sideways, the video is full screen; back upright, it is at the top again.
+    // Sideways, the video is full screen; back upright, it is at the top again. The controls kept on screen in portrait
+    // full screen hide again after a while.
+    if (!portrait && _centered) {
+      _centered = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scheduleHide();
+      });
+    }
     final layout = _layoutOf(portrait: portrait);
     final upright = layout == PlayerLayout.upright && controller != null && player != null;
     _noteLayout(upright);
@@ -1234,11 +1277,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       final stripRect = Rect.fromLTWH(0, safe.top, size.width, stripHeight);
       final layoutRect = upright ? stripRect : Offset.zero & size;
       _pullDistance = math.max(1, size.height / 2 - stripRect.center.dy);
-      // Moved by a drag: down to the middle of the screen, larger toward full screen sideways, or down and a little smaller
-      // back from it, as in YouTube's player.
+      // Moved by a drag: down to the middle of the screen or back up to the top, or down and a little smaller back from full
+      // screen sideways, as in YouTube's player. In portrait full screen the picture is centered in the whole screen.
       final morphTo = switch (morphing) {
-        PlayerDrag.pull => stripRect.translate(0, _pullDistance),
-        PlayerDrag.grow => Rect.fromCenter(center: size.center(Offset.zero), width: size.width * 1.15, height: size.width * 1.15 / _aspect),
+        PlayerDrag.pull || PlayerDrag.center => stripRect.translate(0, _pullDistance),
+        PlayerDrag.uncenter => stripRect,
         PlayerDrag.shrink => Rect.fromCenter(
           center: size.center(Offset(0, size.height * 0.35)),
           width: size.width * 0.85,
@@ -1248,7 +1291,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       };
       final videoRect = Rect.lerp(layoutRect, morphTo, morph)!;
       // Pulled down, what is under the picture goes down with it as it fades.
-      final pulled = morphing == PlayerDrag.pull ? videoRect.top - layoutRect.top : 0.0;
+      final pulled = morphing == PlayerDrag.pull || morphing == PlayerDrag.center ? videoRect.top - layoutRect.top : 0.0;
       final shrink = _towardMini ? Curves.easeOut.transform(away) : 0.0;
       final pictureRect = _towardMini && away > 0 ? Rect.lerp(videoRect, _awayRect(size), shrink)! : videoRect;
       // Everything but the picture fades as it shrinks, quickly, so the small window is the picture alone.
@@ -1256,7 +1299,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       // picture reaches the middle.
       final rest =
           (_towardMini ? (1 - away * 3).clamp(0.0, 1.0) : 1.0) *
-          (1 - morph * (morphing == PlayerDrag.pull ? 1.1 : 2)).clamp(0.0, 1.0);
+          (1 - morph * (morphing == PlayerDrag.pull || morphing == PlayerDrag.center ? 1.1 : 2)).clamp(0.0, 1.0);
       final moving = away > 0 || morphing != null;
 
       final picture = Stack(
@@ -1408,7 +1451,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               color: Color.lerp(
                 upright ? Palette.canvas : Colors.black,
                 switch (morphing) {
-                  PlayerDrag.pull || PlayerDrag.grow => Colors.black,
+                  PlayerDrag.pull || PlayerDrag.center => Colors.black,
+                  PlayerDrag.uncenter => Palette.canvas,
                   _ => upright ? Palette.canvas : Colors.black,
                 },
                 morph,
@@ -1423,7 +1467,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               bottom: 0,
               child: Transform.translate(
                 offset: Offset(0, pulled),
-                child: IgnorePointer(ignoring: moving, child: Opacity(opacity: rest, child: _FadeIn(child: panel()))),
+                // A swipe down on the title or the dock takes the picture to portrait full screen; the list scrolls.
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragStart: (_) => _dragStarted(),
+                  onVerticalDragUpdate: (details) => _dragBy(details.delta.dy, onPicture: false),
+                  onVerticalDragEnd: (details) => _dragEnded(details.velocity.pixelsPerSecond.dy),
+                  onVerticalDragCancel: () => _dragEnded(0),
+                  child: IgnorePointer(ignoring: moving, child: Opacity(opacity: rest, child: _FadeIn(child: panel()))),
+                ),
               ),
             ),
           Positioned.fromRect(
@@ -1561,6 +1613,9 @@ enum PlayerLayout {
   /// A wide video held upright, while the player turns with the phone: at the top, with the rest under it.
   upright,
 
+  /// The same in portrait full screen: in the middle of a black screen, with the full-screen controls on it.
+  centered,
+
   /// The same video turned sideways, full screen.
   fullScreenOfUpright,
 
@@ -1573,11 +1628,17 @@ enum PlayerDrag {
   /// Shrinks the player into the small window.
   minimize,
 
-  /// Upright, pulls the picture down toward the middle with what is under it; let go, the player goes on into the small
-  /// window.
+  /// Upright, on the picture: pulls it down toward the middle with what is under it; let go, the player goes on into the
+  /// small window.
   pull,
 
-  /// Grows it toward full screen, sideways.
+  /// Upright, below the picture: moves it down to the middle with what is under it, into portrait full screen.
+  center,
+
+  /// Moves it back up (portrait full screen to upright).
+  uncenter,
+
+  /// Full screen sideways, once let go; the picture stays where it is until the phone turns.
   grow,
 
   /// Shrinks it back from full screen to upright.
@@ -1585,15 +1646,21 @@ enum PlayerDrag {
 
   /// Up next, once let go.
   upNext,
+
+  /// Nothing.
+  none,
 }
 
-/// What a drag [down] (or up) does in [layout], as in YouTube's player. Upright, down pulls the picture toward the small
-/// window and up goes full screen; a wide video full screen goes back upright. In full screen in the video's own shape,
-/// down shrinks the player and up lists what plays next.
+/// What a drag [down] (or up) does in [layout], [onPicture] or below it, as in YouTube's player. Upright, down on the
+/// picture pulls it toward the small window and below it goes to portrait full screen, and up on the picture goes full
+/// screen sideways. In portrait full screen, up goes back to the top and down shrinks the player; a wide video full screen
+/// sideways goes back upright. In full screen in the video's own shape, down shrinks the player and up lists what plays
+/// next.
 @visibleForTesting
-PlayerDrag playerDrag(PlayerLayout layout, {required bool down}) => switch ((layout, down)) {
-  (PlayerLayout.upright, true) => PlayerDrag.pull,
-  (PlayerLayout.upright, false) => PlayerDrag.grow,
+PlayerDrag playerDrag(PlayerLayout layout, {required bool down, bool onPicture = true}) => switch ((layout, down)) {
+  (PlayerLayout.upright, true) => onPicture ? PlayerDrag.pull : PlayerDrag.center,
+  (PlayerLayout.upright, false) => onPicture ? PlayerDrag.grow : PlayerDrag.none,
+  (PlayerLayout.centered, false) => PlayerDrag.uncenter,
   (PlayerLayout.fullScreenOfUpright, true) => PlayerDrag.shrink,
   (_, true) => PlayerDrag.minimize,
   (_, false) => PlayerDrag.upNext,

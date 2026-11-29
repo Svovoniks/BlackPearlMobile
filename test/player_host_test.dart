@@ -79,11 +79,18 @@ void main() {
       expect(swipeOf(80, -900), Swipe.none);
     });
 
-    test('upright, down pulls the picture toward the small window; up goes full screen and down there comes back', () {
+    test('upright, down on the picture pulls it toward the small window; up goes full screen and down there comes back', () {
       expect(playerDrag(PlayerLayout.upright, down: true), PlayerDrag.pull);
       expect(playerDrag(PlayerLayout.upright, down: false), PlayerDrag.grow);
       expect(playerDrag(PlayerLayout.fullScreenOfUpright, down: true), PlayerDrag.shrink);
       expect(playerDrag(PlayerLayout.fullScreenOfUpright, down: false), PlayerDrag.upNext);
+    });
+
+    test('upright, down below the picture goes to portrait full screen, where up comes back and down shrinks the player', () {
+      expect(playerDrag(PlayerLayout.upright, down: true, onPicture: false), PlayerDrag.center);
+      expect(playerDrag(PlayerLayout.upright, down: false, onPicture: false), PlayerDrag.none);
+      expect(playerDrag(PlayerLayout.centered, down: false), PlayerDrag.uncenter);
+      expect(playerDrag(PlayerLayout.centered, down: true), PlayerDrag.minimize);
     });
 
     test("full screen in the video's own shape, down shrinks the player and up lists what plays next", () {
