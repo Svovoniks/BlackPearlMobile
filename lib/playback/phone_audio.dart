@@ -102,6 +102,9 @@ class PhoneAudio {
   // Taken for good, and given up: Android says nothing more until it is asked again.
   bool _gaveUp = false;
 
+  // How many times the sound was given up ([done]): an answer to a request from before that is about sound given up.
+  int _releases = 0;
+
   // Paused for a passing sound: plays again when Android gives the sound back.
   bool _interrupted = false;
 
@@ -130,14 +133,21 @@ class PhoneAudio {
     if (_asking) return;
     _asking = true;
     _gaveUp = false;
+    final releases = _releases;
     final String? answer;
     try {
       answer = await invoke<String>('request');
     } finally {
       _asking = false;
     }
-    // The phone's sound is the app's, whoever asked for it; unless nothing plays any more and it was given up.
-    if (answer == 'granted' && _user != null) _focused = true;
+    if (releases != _releases) {
+      // Given up while it asked: whoever plays since asks again.
+      final now = _user;
+      if (now != null && _playing && !_focused) unawaited(_ask(now));
+      return;
+    }
+    // The phone's sound is the app's, whoever asked for it.
+    if (answer == 'granted') _focused = true;
     if (!identical(user, _user)) return;
     switch (answer) {
       case 'granted':
@@ -169,7 +179,7 @@ class PhoneAudio {
     if (!identical(user, _user)) return;
     _user = null;
     _playing = _focused = _interrupted = _gaveUp = false;
-    _video = null;
+    _releases++;
     unawaited(invoke('release'));
   }
 

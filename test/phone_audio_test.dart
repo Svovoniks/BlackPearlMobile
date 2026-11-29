@@ -138,6 +138,19 @@ void main() {
       expect(video.heard, [Interruption.lost]);
       expect(sound.heard, isEmpty);
     });
+    test('given up while it asks, the answer counts for nothing, and whoever plays since asks again', () async {
+      final audio = RecordingAudio();
+      final sound = FakeUser(), video = FakeUser();
+      audio.playing(sound, true);
+      audio.done(sound);
+      audio.playing(video, true);
+      await pumpEventQueue();
+      expect(audio.methods.where((m) => m == 'request' || m == 'release'), ['request', 'release', 'request']);
+      audio.playing(video, false);
+      audio.playing(video, true);
+      await pumpEventQueue();
+      expect(audio.requests, 2, reason: 'the second answer holds it');
+    });
   });
 
   group("the video's media session", () {
@@ -176,6 +189,20 @@ void main() {
       audio.showVideo(video, null);
       audio.buttonPressed('play', null);
       expect(video.heard, hasLength(2));
+    });
+
+    test("the PC's sound done as a phone video shows its session leaves that session alone", () async {
+      final audio = RecordingAudio();
+      final sound = FakeUser(), video = FakeUser();
+      audio.playing(sound, true);
+      await pumpEventQueue();
+      audio.showVideo(video, film);
+      audio.done(sound);
+      expect(shown(audio), hasLength(1), reason: 'the video keeps its session');
+      audio.buttonPressed('pause', null);
+      expect(video.heard, ['pause']);
+      audio.done(video);
+      expect(shown(audio).last, isNull, reason: 'and takes it away when done, though it never played');
     });
 
     test('a video that never played takes its session away when done', () {
