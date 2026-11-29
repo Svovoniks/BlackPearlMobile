@@ -79,9 +79,18 @@ void main() {
       expect(swipeOf(80, -900), Swipe.none);
     });
 
-    test('down shrinks the player, except a wide video full screen in a player that turns with the phone, which goes back upright', () {
-      expect(swipeDownMinimizes(fullScreenOfUpright: false), isTrue);
-      expect(swipeDownMinimizes(fullScreenOfUpright: true), isFalse);
+    test('upright, down centers the picture and a second one shrinks the player; up goes full screen and back', () {
+      expect(playerDrag(PlayerLayout.upright, down: true), PlayerDrag.center);
+      expect(playerDrag(PlayerLayout.centered, down: true), PlayerDrag.minimize);
+      expect(playerDrag(PlayerLayout.centered, down: false), PlayerDrag.uncenter);
+      expect(playerDrag(PlayerLayout.upright, down: false), PlayerDrag.grow);
+      expect(playerDrag(PlayerLayout.fullScreenOfUpright, down: true), PlayerDrag.shrink);
+      expect(playerDrag(PlayerLayout.fullScreenOfUpright, down: false), PlayerDrag.upNext);
+    });
+
+    test("full screen in the video's own shape, down shrinks the player and up lists what plays next", () {
+      expect(playerDrag(PlayerLayout.fullScreen, down: true), PlayerDrag.minimize);
+      expect(playerDrag(PlayerLayout.fullScreen, down: false), PlayerDrag.upNext);
     });
   });
 

@@ -66,9 +66,13 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   however the phone is held; Settings › Turn the player with the phone makes the player turn with the phone instead.
   Then a wide video held upright plays at the top of the screen, with its title, the controls and Up next under it,
   as in YouTube's app. Turned sideways, or swiped up (or its full-screen button), it fills the screen; a swipe down
-  there takes it back upright. Either way it keeps that shape until the phone is turned to match.
-  On the picture, as in YouTube's player: a swipe down shrinks the player into the small window (below). A swipe up
-  in full screen opens Up next. A pinch zooms the picture to fill the screen and back, and holding a finger on it plays
+  there takes it back upright. Either way it keeps that shape until the phone is turned to match. A swipe down on the
+  video at the top moves it to the middle of a black screen, with the controls kept on it; a swipe up brings it back
+  to the top, and a second swipe down shrinks the player into the small window (below). Each swipe moves the video as
+  the finger goes (it grows toward full screen, shrinks back from it, or slides to the middle), and it goes back if
+  let go early.
+  On the picture, as in YouTube's player: elsewhere a swipe down shrinks the player into the small window, and a
+  swipe up in full screen opens Up next. A pinch zooms the picture to fill the screen and back, and holding a finger on it plays
   at twice the speed until it lifts.
 - **The small window.** A swipe down on the player, its ⌄ button or Back shrinks it into a small window in a corner of
   the app, and the video plays on while the Library, Search and the rest are used. A tap opens the player again,
