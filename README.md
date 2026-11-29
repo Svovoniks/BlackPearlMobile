@@ -73,9 +73,9 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   the video (on the title or the controls), it moves the same way into portrait full screen: the video in the middle of
   a black screen with the full-screen controls kept on it, where a swipe up brings it back to the top and a swipe down
   shrinks the player into the small window; Back there brings it back to the top first. Each of these goes back if let
-  go early. Swipes on the full-screen controls (the top bar and the dock) work as on the video.
-  On the picture, as in YouTube's player: elsewhere a swipe down shrinks the player into the small window, and a
-  swipe up in full screen opens Up next. A pinch zooms the picture to fill the screen and back, and holding a finger on it plays
+  go early.
+  On the picture, or on the controls over it (the top bar and the dock), as in YouTube's player: elsewhere a swipe down
+  shrinks the player into the small window, and a swipe up in full screen opens Up next. A pinch zooms the picture to fill the screen and back, and holding a finger on it plays
   at twice the speed until it lifts.
 - **The small window.** A swipe down on the player, its ⌄ button or Back shrinks it into a small window in a corner of
   the app, and the video plays on while the Library, Search and the rest are used. A tap opens the player again,

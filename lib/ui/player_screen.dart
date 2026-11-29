@@ -1291,8 +1291,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _pullDistance = math.max(1, size.height / 2 - stripRect.center.dy);
       _growDistance = math.max(1, stripRect.height * 0.6);
       // Moved by a drag: down to the middle of the screen or back up to the top, larger toward full screen sideways (up and
-      // out from its bottom edge, which stays put), or down and a little smaller back from it, as in YouTube's player. In portrait full screen the picture
-      // is centered in the whole screen.
+      // out from its bottom edge, which stays put), or down and a little smaller back from it, as in YouTube's player. In
+      // portrait full screen the picture is centered in the whole screen.
       final morphTo = switch (morphing) {
         PlayerDrag.pull || PlayerDrag.center => stripRect.translate(0, _pullDistance),
         PlayerDrag.uncenter => stripRect,
@@ -1417,8 +1417,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         ],
       );
 
-      // Over the picture, the top bar and the dock take swipes as the picture does: they move it between layouts or into
-      // the small window. Their buttons still take taps, and the timeline its sideways drags.
+      // Over the picture, the top bar and the dock take swipes as the picture does, whether or not the player turns with
+      // the phone: they move it between layouts, into the small window, or open Up next. Their buttons still take taps,
+      // and the timeline its sideways drags.
       Widget swipes(Widget child) => GestureDetector(
         onVerticalDragStart: (_) => _dragStarted(),
         onVerticalDragUpdate: (details) => _dragBy(details.delta.dy, onPicture: true),
