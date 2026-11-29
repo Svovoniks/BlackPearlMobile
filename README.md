@@ -66,21 +66,22 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   however the phone is held; Settings › Turn the player with the phone makes the player turn with the phone instead.
   Then a wide video held upright plays at the top of the screen, with its title, the controls and Up next under it,
   as in YouTube's app. Turned sideways, or swiped up (or its full-screen button), it fills the screen; a swipe down
-  there takes it back upright. Either way it keeps that shape until the phone is turned to match; swiped up, the
-  video stays where it is until then. Pulled down by the video, it follows the finger to the middle of the screen while
-  what is under it slides down and fades; let go, it shrinks on into the small window (below). Swiped down below the
+  there takes it back upright. Either way it keeps that shape until the phone is turned to match. Swiped up, the
+  video grows where it is with the finger, and in full screen a swipe down slides it down and a little smaller. Pulled
+  down by the video, it follows the finger to the middle of the screen while what is under it slides down and fades;
+  let go, it shrinks on into the small window (below). Swiped down below the
   video (on the title or the controls), it moves the same way into portrait full screen: the video in the middle of a
   black screen with the full-screen controls kept on it, where a swipe up brings it back to the top and a swipe down
-  shrinks the player into the small window. In full screen sideways, a swipe down slides the video down and a little
-  smaller with the finger. Each of these goes back if let go early.
+  shrinks the player into the small window; Back there brings it back to the top first. Each of these goes back if let
+  go early.
   On the picture, as in YouTube's player: elsewhere a swipe down shrinks the player into the small window, and a
   swipe up in full screen opens Up next. A pinch zooms the picture to fill the screen and back, and holding a finger on it plays
   at twice the speed until it lifts.
 - **The small window.** A swipe down on the player, its ⌄ button or Back shrinks it into a small window in a corner of
   the app, and the video plays on while the Library, Search and the rest are used. A tap opens the player again,
-  Play/Pause and ✕ are on the window, and a drag moves it to another corner. Thrown off a side, it closes the video,
-  as ✕ does. It steps aside while a sheet or a dialog is open. Another video started on the phone, a title played on
-  the PC, or another PC chosen, stops it first.
+  Play/Pause and ✕ are on the window, and a drag moves it to another corner; it stays on the screen however it is
+  thrown, and ✕ closes the video. It steps aside while a sheet or a dialog is open. Another video started on the
+  phone, a title played on the PC, or another PC chosen, stops it first.
 - **Queues.** The PC's saved queues (its Queues page) are in the Library's Queues section: each opens its videos in order, with Play
   on the phone or on the PC from where it continues. A video played from a queue steps through the queue: Previous,
   Next, the up-next card and Loop all follow it, on the phone and on the PC. The player's Up next page lists the show's
