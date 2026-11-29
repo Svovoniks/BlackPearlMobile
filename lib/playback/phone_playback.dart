@@ -1651,6 +1651,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     final player = _player;
     if (stream == null || player == null) return null;
     _endUpNext();
+    // The PC plays it now: a call that paused it doesn't start it here again when it ends.
+    audio?.stayPaused(this);
     await player.pause();
     // While stalled, where the video stopped: a stopped player may have gone back to 0:00.
     final position = _stalledAt ?? _positionOf(player);
@@ -1777,6 +1779,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   /// The small picture-in-picture window was closed: the video stops, and stays stopped when the app opens again.
   Future<void> pictureInPictureClosed() async {
     _resumeOnReturn = false;
+    // Nor after a call that paused it: closed, it stays stopped.
+    audio?.stayPaused(this);
     // Nor does the next episode start on its own: its countdown ran on while the app was away.
     _endUpNext();
     final player = _player;

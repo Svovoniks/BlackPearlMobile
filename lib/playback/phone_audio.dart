@@ -136,10 +136,12 @@ class PhoneAudio {
     } finally {
       _asking = false;
     }
+    // The phone's sound is the app's, whoever asked for it; unless nothing plays any more and it was given up.
+    if (answer == 'granted' && _user != null) _focused = true;
     if (!identical(user, _user)) return;
     switch (answer) {
       case 'granted':
-        _focused = true;
+        break;
       case 'delayed':
         // A call is on: it waits for the call to end.
         if (_playing) {
@@ -151,12 +153,18 @@ class PhoneAudio {
     }
   }
 
-  /// [user] stopped for good (its player closed): the phone's sound and its media session go.
+  /// [user] was stopped on purpose (its small window closed, or it went to the PC) while a passing sound paused it: it
+  /// doesn't play again when that sound ends.
+  void stayPaused(AudioUser user) {
+    if (identical(user, _user)) _interrupted = false;
+  }
+
+  /// [user] stopped for good (its player closed): the phone's sound goes, and its media session.
   void done(AudioUser user) {
-    // A video that never played has a session all the same.
+    // Its own session only: another user's video stays.
     if (identical(user, _buttons) && _video != null) {
       _video = null;
-      if (!identical(user, _user)) unawaited(invoke('video', null));
+      unawaited(invoke('video', null));
     }
     if (!identical(user, _user)) return;
     _user = null;

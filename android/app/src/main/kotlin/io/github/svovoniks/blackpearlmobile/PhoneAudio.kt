@@ -217,10 +217,12 @@ object PhoneAudio {
         current.release()
     }
 
-    /** Nothing plays on the phone any more: its sound goes back to whoever wants it. */
+    /**
+     * Nothing plays on the phone any more: its sound goes back to whoever wants it. The video's session goes on its own
+     * ("video" with nothing), as it may belong to another player than the one done.
+     */
     private fun release() {
         listenForNoisy(false)
         abandon()
-        releaseSession()
     }
 }

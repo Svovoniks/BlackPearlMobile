@@ -9,7 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
 
 import 'fake_pc.dart';
-import 'phone_audio_test.dart' show RecordingAudio;
+import 'fake_audio.dart';
 
 void main() {
   FakeRemoteLink link() => FakeRemoteLink(pcName: 'Study', status: const LinkStatus(LinkPhase.connected))..offered = const {'watch'};
@@ -1132,6 +1132,34 @@ void main() {
       expect(player.playing, isTrue);
       await playback.stop();
       expect(audio.methods.last, 'release');
+      playback.dispose();
+    });
+
+    test('a video stopped by closing its small window, or handed to the PC, during a call stays stopped after it', () async {
+      final pc = link();
+      final player = _FakePlayer()..durationMs = 600000;
+      final audio = RecordingAudio();
+      final playback = PhonePlayback(link: pc, createPlayer: () => player, audio: audio);
+      pc.answer = (type, fields) async => file();
+      await playback.watch('film');
+      await pumpEventQueue();
+      playback.pictureInPictureShown();
+      audio.focusChanged('loss-transient');
+      expect(player.playing, isFalse);
+      await playback.pictureInPictureClosed();
+      await playback.background();
+      audio.focusChanged('gain');
+      expect(playback.resumesOnReturn, isFalse);
+      await playback.foreground();
+      expect(player.playing, isFalse);
+
+      await player.play();
+      audio.playing(playback, true);
+      audio.focusChanged('loss-transient');
+      pc.answer = (type, fields) async => {'type': type};
+      await playback.continueOnPc();
+      audio.focusChanged('gain');
+      expect(player.playing, isFalse, reason: 'the PC plays it now');
       playback.dispose();
     });
 
