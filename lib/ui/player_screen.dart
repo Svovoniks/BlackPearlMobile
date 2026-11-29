@@ -679,7 +679,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     if (_pinching || _controller == null) return;
     _dragDy += details.focalPointDelta.dy;
-    if (_dragDy == 0) return;
+    // Which way it goes is chosen once it has gone a little way, so a start the other way doesn't decide it.
+    if (_dragAction == null && _dragDy.abs() < 8) return;
     final action = _dragAction ??= playerDrag(_layout, down: _dragDy > 0);
     final height = MediaQuery.sizeOf(context).height;
     switch (action) {
@@ -698,6 +699,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (_dragsAway) _away.value = (_dragDy / (height * 0.55)).clamp(0.0, 1.0);
       // The picture moves to the middle or back up, grows toward full screen or shrinks back, with the finger.
       case PlayerDrag.center || PlayerDrag.uncenter || PlayerDrag.grow || PlayerDrag.shrink:
+        // A move still springing back or finishing when this drag starts ends where it is: the drag starts its own.
+        if (_morphing != null && (_morphing != action || _morph.isAnimating)) {
+          _morph.stop();
+          setState(_endMorph);
+        }
         if (_morphing == null) {
           _hideTimer?.cancel();
           setState(() {
@@ -717,8 +723,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_leaving) return;
     if (_pinching) {
       _pinching = false;
-      // Upright, the picture already fills its strip.
-      if (_pinch > 1.08 && _fit != BoxFit.cover && _uprightShown != true) {
+      // Upright, the picture already fills its strip; centered, filling the tall screen would crop most of it.
+      if (_pinch > 1.08 && _fit != BoxFit.cover && _uprightShown != true && !_centered) {
         setState(() => _fit = BoxFit.cover);
         _flash('Zoomed to fill');
       } else if (_pinch < 0.93 && _fit != BoxFit.contain) {
@@ -764,9 +770,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _settleMorph() {
     final morphing = _morphing;
     unawaited(
-      _morph.animateTo(0, duration: const Duration(milliseconds: 200), curve: Curves.easeOutCubic).whenComplete(() {
-        if (mounted && identical(_morphing, morphing)) setState(_endMorph);
-      }),
+      _morph.animateTo(0, duration: const Duration(milliseconds: 200), curve: Curves.easeOutCubic).orCancel.then(
+        (_) {
+          if (mounted && identical(_morphing, morphing)) setState(_endMorph);
+        },
+        // Stopped by another drag, which took the move over.
+        onError: (Object _) {},
+      ),
     );
   }
 
@@ -779,7 +789,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   Future<void> _completeMorph(PlayerDrag morphing) async {
-    await _morph.animateTo(1, duration: Duration(milliseconds: 60 + (180 * (1 - _morph.value)).round()), curve: Curves.easeOutCubic);
+    try {
+      await _morph.animateTo(1, duration: Duration(milliseconds: 60 + (180 * (1 - _morph.value)).round()), curve: Curves.easeOutCubic).orCancel;
+    } on TickerCanceled {
+      // Another drag took the move over.
+      return;
+    }
     if (!mounted || _morphing != morphing) return;
     switch (morphing) {
       case PlayerDrag.center:
@@ -795,6 +810,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           _centered = false;
           _endMorph();
         });
+        // Back at the top, the controls hide again after a while.
+        _scheduleHide();
       case PlayerDrag.grow || PlayerDrag.shrink:
         // The phone turns to the other shape; the picture stays where the drag left it until it has. Should it not turn
         // (a phone that won't), the picture goes back.
@@ -1033,8 +1050,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final pending = playback.pending.value;
     final upNext = playback.upNext.value;
     // A wide video held upright, while the player turns with the phone: the video at the top, and the rest under it.
-    // Sideways, the video is full screen; back upright, it is at the top again.
-    if (!portrait) _centered = false;
+    // Sideways, the video is full screen; back upright, it is at the top again. The controls kept on screen while it was
+    // centered hide again after a while.
+    if (!portrait && _centered) {
+      _centered = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scheduleHide();
+      });
+    }
     final layout = _layoutOf(portrait: portrait);
     final upright = layout == PlayerLayout.upright && controller != null && player != null;
     _noteLayout(upright);
@@ -1255,8 +1278,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 ),
               ),
             ),
-          // Taps show or hide the controls and double taps on a side seek (see _tapUp); a swipe down shrinks the player,
-          // up goes full screen or lists what plays next, a pinch zooms, and holding plays at twice the speed.
+          // Taps show or hide the controls and double taps on a side seek (see _tapUp); swipes move the picture between
+          // layouts or into the small window (see playerDrag), a pinch zooms, and holding plays at twice the speed.
           Positioned.fill(
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
@@ -1389,7 +1412,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               color: Color.lerp(
                 upright ? Palette.canvas : Colors.black,
                 switch (morphing) {
-                  PlayerDrag.center => Colors.black,
+                  PlayerDrag.center || PlayerDrag.grow => Colors.black,
                   PlayerDrag.uncenter => Palette.canvas,
                   _ => upright ? Palette.canvas : Colors.black,
                 },
@@ -1412,65 +1435,65 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           if (!upright)
             _FadeIn(
               child: IgnorePointer(
-              ignoring: !shown || moving,
-              child: Opacity(
-                opacity: rest,
-                child: AnimatedOpacity(
-                  opacity: shown ? 1 : 0,
-                  duration: const Duration(milliseconds: 180),
-                  child: Stack(
-                    children: [
-                      // A menu dims the picture, and a tap on it closes the menu.
-                      if (_menu != null)
-                        Positioned.fill(
-                          child: GestureDetector(
-                            onTap: _closeMenu,
-                            child: const ColoredBox(color: Color(0x52000000)),
+                ignoring: !shown || moving,
+                child: Opacity(
+                  opacity: rest,
+                  child: AnimatedOpacity(
+                    opacity: shown ? 1 : 0,
+                    duration: const Duration(milliseconds: 180),
+                    child: Stack(
+                      children: [
+                        // A menu dims the picture, and a tap on it closes the menu.
+                        if (_menu != null)
+                          Positioned.fill(
+                            child: GestureDetector(
+                              onTap: _closeMenu,
+                              child: const ColoredBox(color: Color(0x52000000)),
+                            ),
                           ),
-                        ),
-                      AnimatedOpacity(
-                        opacity: _menu == null ? 1 : 0,
-                        duration: const Duration(milliseconds: 150),
-                        child: IgnorePointer(
-                          ignoring: _menu != null,
-                          child: Stack(
-                            children: [
-                              const Positioned(
-                                left: 0,
-                                right: 0,
-                                top: 0,
-                                height: 130,
-                                child: IgnorePointer(
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        begin: Alignment.topCenter,
-                                        end: Alignment.bottomCenter,
-                                        colors: [Color(0x9E000000), Color(0x00000000)],
+                        AnimatedOpacity(
+                          opacity: _menu == null ? 1 : 0,
+                          duration: const Duration(milliseconds: 150),
+                          child: IgnorePointer(
+                            ignoring: _menu != null,
+                            child: Stack(
+                              children: [
+                                const Positioned(
+                                  left: 0,
+                                  right: 0,
+                                  top: 0,
+                                  height: 130,
+                                  child: IgnorePointer(
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topCenter,
+                                          end: Alignment.bottomCenter,
+                                          colors: [Color(0x9E000000), Color(0x00000000)],
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
-                              ),
-                              Positioned(top: safe.top + 14, left: safe.left + side, right: safe.right + side, child: topBar),
-                            ],
+                                Positioned(top: safe.top + 14, left: safe.left + side, right: safe.right + side, child: topBar),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                      // As far from the bottom edge as the top bar is from the top (see controlInsets on the gesture strip).
-                      // The up-next card's timeline is its last row, and takes touches down to 4 dp above the card's
-                      // bottom: the card rises as far as it takes to keep that drag above the gesture strip.
-                      Positioned(
-                        left: safe.left + side,
-                        right: safe.right + side,
-                        bottom: upNext == null ? safe.bottom + 14 : [safe.bottom + 14, MediaQuery.systemGestureInsetsOf(context).bottom].reduce((a, b) => a > b ? a : b),
-                        child: KeyedSubtree(key: _dockKey, child: dock),
-                      ),
-                    ],
+                        // As far from the bottom edge as the top bar is from the top (see controlInsets on the gesture strip).
+                        // The up-next card's timeline is its last row, and takes touches down to 4 dp above the card's
+                        // bottom: the card rises as far as it takes to keep that drag above the gesture strip.
+                        Positioned(
+                          left: safe.left + side,
+                          right: safe.right + side,
+                          bottom: upNext == null ? safe.bottom + 14 : [safe.bottom + 14, MediaQuery.systemGestureInsetsOf(context).bottom].reduce((a, b) => a > b ? a : b),
+                          child: KeyedSubtree(key: _dockKey, child: dock),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
             ),
           // Upright, a menu dims everything else, and a tap anywhere closes it.
           if (upright && _menu != null)
