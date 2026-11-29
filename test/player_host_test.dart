@@ -79,10 +79,8 @@ void main() {
       expect(swipeOf(80, -900), Swipe.none);
     });
 
-    test('upright, down centers the picture and a second one shrinks the player; up goes full screen and back', () {
-      expect(playerDrag(PlayerLayout.upright, down: true), PlayerDrag.center);
-      expect(playerDrag(PlayerLayout.centered, down: true), PlayerDrag.minimize);
-      expect(playerDrag(PlayerLayout.centered, down: false), PlayerDrag.uncenter);
+    test('upright, down pulls the picture toward the small window; up goes full screen and down there comes back', () {
+      expect(playerDrag(PlayerLayout.upright, down: true), PlayerDrag.pull);
       expect(playerDrag(PlayerLayout.upright, down: false), PlayerDrag.grow);
       expect(playerDrag(PlayerLayout.fullScreenOfUpright, down: true), PlayerDrag.shrink);
       expect(playerDrag(PlayerLayout.fullScreenOfUpright, down: false), PlayerDrag.upNext);
