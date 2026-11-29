@@ -84,9 +84,9 @@ void main() {
       expect(playerDrag(PlayerLayout.fullScreenOfUpright, down: false), PlayerDrag.upNext);
     });
 
-    test('upright, down below the picture goes to portrait full screen, where up comes back and down shrinks the player', () {
+    test('upright, below the picture down goes to portrait full screen (where up comes back and down shrinks the player) and up full screen', () {
       expect(playerDrag(PlayerLayout.upright, down: true, onPicture: false), PlayerDrag.center);
-      expect(playerDrag(PlayerLayout.upright, down: false, onPicture: false), PlayerDrag.none);
+      expect(playerDrag(PlayerLayout.upright, down: false, onPicture: false), PlayerDrag.grow);
       expect(playerDrag(PlayerLayout.centered, down: false), PlayerDrag.uncenter);
       expect(playerDrag(PlayerLayout.centered, down: true), PlayerDrag.minimize);
     });
