@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -17,7 +18,11 @@ enum PlayerExit { minimize, close }
 
 /// One controller per player: the player screen and the small window show the same picture.
 final Expando<VideoController> _controllers = Expando('video controllers');
-VideoController videoControllerFor(Player player) => _controllers[player] ??= VideoController(player);
+VideoController? videoControllerFor(Player player) => debugNoPicture ? null : _controllers[player] ??= VideoController(player);
+
+/// Tests: players get no video output (media_kit's needs a real libmpv), and show as still opening.
+@visibleForTesting
+bool debugNoPicture = false;
 
 /// Notes whether a sheet or a dialog is on top of the pages, which the small window keeps out of the way of.
 class PlayerRouteObserver extends NavigatorObserver {
@@ -114,7 +119,7 @@ class _Session {
   TransitionRoute<PlayerExit>? route;
 }
 
-class PlayerHostState extends State<PlayerHost> {
+class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
   _Session? _session;
   bool _mini = false;
   bool _starting = false;
@@ -137,7 +142,8 @@ class PlayerHostState extends State<PlayerHost> {
 
   Player? _player;
   final List<StreamSubscription<Object?>> _subscriptions = [];
-  bool _pipDismissed = false;
+  // Back from picture in picture to the app (not closed): the player opens once the app shows.
+  bool _expandOnReturn = false;
 
   PictureInPicture get pip => PictureInPicture.instance;
 
@@ -151,6 +157,25 @@ class PlayerHostState extends State<PlayerHost> {
   void initState() {
     super.initState();
     widget.observer.popupOnTop.addListener(_rebuild);
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !_expandOnReturn) return;
+    _expandOnReturn = false;
+    if (minimized && !pip.active.value) expand();
+  }
+
+  // While the tree is locked (a page going away calls close()), the change shows on the next frame.
+  bool get _locked => SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks;
+
+  Future<void> _unlocked() async {
+    if (!_locked) return;
+    final done = Completer<void>();
+    SchedulerBinding.instance.addPostFrameCallback((_) => done.complete());
+    SchedulerBinding.instance.scheduleFrame();
+    await done.future;
   }
 
   /// The window keeps above the bar that shows what the PC plays, while [shows] says it is there; [source] says when
@@ -182,6 +207,7 @@ class PlayerHostState extends State<PlayerHost> {
   @override
   void dispose() {
     _barSource?.removeListener(_barChanged);
+    WidgetsBinding.instance.removeObserver(this);
     widget.observer.popupOnTop.removeListener(_rebuild);
     _leaveMini();
     super.dispose();
@@ -267,6 +293,7 @@ class PlayerHostState extends State<PlayerHost> {
   /// Closes the phone's video, on the player screen or in the small window: it stops once its picture is off screen,
   /// and the PC learns where it got to.
   Future<void> close() async {
+    await _unlocked();
     final session = _session;
     if (session == null) return;
     _leaveMini();
@@ -287,6 +314,10 @@ class PlayerHostState extends State<PlayerHost> {
   void drop(PhonePlayback playback) {
     final session = _session;
     if (session == null || !identical(session.playback, playback)) return;
+    if (_locked) {
+      SchedulerBinding.instance.addPostFrameCallback((_) => drop(playback));
+      return;
+    }
     _leaveMini();
     _session = null;
     final route = session.route;
@@ -313,7 +344,7 @@ class PlayerHostState extends State<PlayerHost> {
     _follow(session.playback.player);
     pip.onToggle = _pipToggle;
     pip.onDismissed = _pipClosed;
-    pip.onShown = session.playback.pictureInPictureShown;
+    pip.onShown = _pipShown;
     pip.onReady = _syncPip;
     pip.active.addListener(_pipChanged);
     _syncPip();
@@ -325,8 +356,9 @@ class PlayerHostState extends State<PlayerHost> {
     if (pip.onToggle == _pipToggle) pip.onToggle = null;
     if (pip.onDismissed == _pipClosed) pip.onDismissed = null;
     if (pip.onReady == _syncPip) pip.onReady = null;
-    if (session != null && pip.onShown == session.playback.pictureInPictureShown) pip.onShown = null;
+    if (pip.onShown == _pipShown) pip.onShown = null;
     pip.active.removeListener(_pipChanged);
+    _expandOnReturn = false;
     session?.playback.removeListener(_playbackChanged);
     session?.playback.notice.removeListener(_notice);
     if (_mini) unawaited(pip.update(wanted: false));
@@ -394,29 +426,32 @@ class PlayerHostState extends State<PlayerHost> {
     );
   }
 
+  // A handler of the window's own: the player screen, going away after the window took over, lets go of only its own.
+  void _pipShown() => _session?.playback.pictureInPictureShown();
+
   void _pipToggle() {
     _session?.playback.pictureInPictureShown();
     _playOrPause();
   }
 
   void _pipClosed() {
-    _pipDismissed = true;
+    _expandOnReturn = false;
     unawaited(_session?.playback.pictureInPictureClosed());
   }
 
-  // Back from the small window to the app, as with its expand button: the player opens, as YouTube's does. Closed, it
-  // stays as it was.
+  // Back from picture in picture to the app, as with its expand button: the player opens, as YouTube's does, once the
+  // app shows. Closed, the window says so separately, and the app doesn't show: nothing opens.
   void _pipChanged() {
     _rebuild();
     if (pip.active.value) {
-      _pipDismissed = false;
+      _expandOnReturn = false;
       return;
     }
-    // "dismissed" comes right after the window says it is gone.
-    scheduleMicrotask(() {
-      if (!mounted || _pipDismissed || !minimized) return;
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
       expand();
-    });
+    } else {
+      _expandOnReturn = true;
+    }
   }
 
   // ---- Where the small window is ----

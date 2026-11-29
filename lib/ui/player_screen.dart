@@ -129,6 +129,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     // In from the small window it was opened from, or up from the bottom.
     _towardMini = widget.from != null;
     _away.addListener(_rebuild);
+    _away.addListener(_syncOpaque);
+    _listTimer = Timer.periodic(const Duration(seconds: 1), (_) => _checkListReady());
     unawaited(_away.animateTo(0, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic).whenComplete(() => _growFrom = null));
   }
 
@@ -150,6 +152,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_fast) unawaited(_player?.setRate(1));
     _away.dispose();
     _flashTimer?.cancel();
+    _listTimer?.cancel();
     playback.removeListener(_changed);
     playback.notice.removeListener(_notice);
     playback.convertOffer.removeListener(_convertOffered);
@@ -339,6 +342,37 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   bool _leaving = false;
   // Left for the small window, which takes picture in picture over.
   bool _minimizing = false;
+
+  // At rest, the player covers the pages under it, which then aren't drawn with every frame of the video; while it moves
+  // (opening, closing, shrinking into the small window) they show around it.
+  ModalRoute<Object?>? _route;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
+  void _syncOpaque() {
+    final entry = _route?.overlayEntries.lastOrNull;
+    final opaque = _away.value == 0;
+    if (entry != null && entry.opaque != opaque) entry.opaque = opaque;
+  }
+
+  // The stream the upright layout's Up next list is for. Its requests hold back the video's reads while the PC answers
+  // them, so it loads once the video is well under way: buffered 10 seconds ahead, or 15 seconds in.
+  String? _listFor;
+  Timer? _listTimer;
+
+  void _checkListReady() {
+    final id = playback.stream?.id;
+    final player = _player;
+    if (!mounted || id == null || id == _listFor || player == null || playback.pending.value != null) return;
+    final state = player.state;
+    if (state.buffer - state.position >= const Duration(seconds: 10) || state.position >= const Duration(seconds: 15)) {
+      setState(() => _listFor = id);
+    }
+  }
 
   // Where the player grows from as it opens, out of the small window; then where the small window is now, which it shrinks
   // into (in the phone's shape now, which may have turned since).
@@ -908,6 +942,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final side = portrait ? 14.0 : 22.0;
     final away = _away.value;
     final queues = playback.link.features.contains('queues');
+    // Upright, what plays next is listed under the dock where there is room; on a short screen the dock keeps Up next.
+    final stripHeight = upright ? math.min(size.width / _aspect, size.height * 0.4) : 0.0;
+    final listed = upright && queues && size.height - safe.top - stripHeight >= 440;
 
     Widget continueButton({required bool compact}) => Tooltip(
       message: 'Continue on ${widget.pcName}',
@@ -1053,7 +1090,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               shuffle: playback.canShuffle && playback.inList ? playback.shuffle : null,
               onShuffle: _toggleShuffle,
               // Upright, what plays next is listed under the dock already.
-              onUpNext: queues && !upright ? () => _options(PlayerOptionsTab.upNext) : null,
+              onUpNext: queues && !listed ? () => _options(PlayerOptionsTab.upNext) : null,
             );
 
       // The open chip's menu sits above the dock, starting where its chip starts.
@@ -1076,7 +1113,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       });
 
       // Where the picture is: the whole screen, or the strip at the top; on its way to the small window as it shrinks.
-      final stripHeight = upright ? math.min(size.width / _aspect, size.height * 0.4) : 0.0;
       final videoRect = upright ? Rect.fromLTWH(0, safe.top, size.width, stripHeight) : Offset.zero & size;
       final shrink = _towardMini ? Curves.easeOut.transform(away) : 0.0;
       final pictureRect = _towardMini && away > 0 ? Rect.lerp(videoRect, _awayRect(size), shrink)! : videoRect;
@@ -1196,7 +1232,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             child: KeyedSubtree(key: _dockKey, child: dock),
           );
           // On a short screen the list has no room; the rest scrolls.
-          if (!queues || constraints.maxHeight < 440) {
+          if (!listed) {
             return SingleChildScrollView(
               padding: EdgeInsets.only(bottom: safe.bottom + 12),
               child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [header, controls]),
@@ -1214,7 +1250,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                   removeTop: true,
                   child: Padding(
                     padding: EdgeInsets.only(bottom: safe.bottom),
-                    child: UpNextList(key: ValueKey(stream?.id), playback: playback, inSheet: false),
+                    child: _listFor == null ? null : UpNextList(key: ValueKey(_listFor), playback: playback, inSheet: false),
                   ),
                 ),
               ),

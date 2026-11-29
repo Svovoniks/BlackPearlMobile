@@ -9,6 +9,7 @@ import 'artwork.dart';
 import 'library_screen.dart';
 import 'mini_remote_bar.dart';
 import 'pebbles.dart';
+import 'player_host.dart';
 import 'theme.dart';
 
 /// Loads a list's pages until it has them all, or [max] entries, and in any case until it has the video [mustHave], so
@@ -725,6 +726,8 @@ class _RemoteUpNextState extends State<_RemoteUpNext> {
       _error = null;
     });
     final selected = _selected;
+    // The PC plays it now: the phone's own video, in its small window, stops.
+    await PlayerHost.maybeOf(context)?.close();
     try {
       await widget.link.ask('play', {
         'id': entry.id,
