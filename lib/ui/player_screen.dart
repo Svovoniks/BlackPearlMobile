@@ -744,7 +744,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           PlayerDrag.grow => -_dragDy / _growDistance,
           _ => _dragDy / (height * 0.35),
         }.clamp(0.0, 1.0);
-      case PlayerDrag.upNext || PlayerDrag.none:
+      case PlayerDrag.upNext:
         break;
     }
   }
@@ -861,7 +861,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           _morphTimer = null;
           if (mounted && _morphing == morphing) _settleMorph();
         });
-      case PlayerDrag.minimize || PlayerDrag.pull || PlayerDrag.upNext || PlayerDrag.none:
+      case PlayerDrag.minimize || PlayerDrag.pull || PlayerDrag.upNext:
         break;
     }
   }
@@ -1290,13 +1290,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       final layoutRect = upright ? stripRect : Offset.zero & size;
       _pullDistance = math.max(1, size.height / 2 - stripRect.center.dy);
       _growDistance = math.max(1, stripRect.height * 0.6);
-      // Moved by a drag: down to the middle of the screen or back up to the top, larger where it is toward full screen
-      // sideways, or down and a little smaller back from it, as in YouTube's player. In portrait full screen the picture
-      // is centered in the whole screen.
+      // Moved by a drag: down to the middle of the screen or back up to the top, larger toward full screen sideways (up and
+      // out from its bottom edge, which stays put), or down and a little smaller back from it, as in YouTube's player. In
+      // portrait full screen the picture is centered in the whole screen.
       final morphTo = switch (morphing) {
         PlayerDrag.pull || PlayerDrag.center => stripRect.translate(0, _pullDistance),
         PlayerDrag.uncenter => stripRect,
-        PlayerDrag.grow => Rect.fromCenter(center: stripRect.center, width: stripRect.width * 1.25, height: stripRect.height * 1.25),
+        PlayerDrag.grow => Rect.fromLTRB(
+          stripRect.center.dx - stripRect.width * 0.625,
+          stripRect.bottom - stripRect.height * 1.25,
+          stripRect.center.dx + stripRect.width * 0.625,
+          stripRect.bottom,
+        ),
         PlayerDrag.shrink => Rect.fromCenter(
           center: size.center(Offset(0, size.height * 0.35)),
           width: size.width * 0.85,
@@ -1412,6 +1417,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         ],
       );
 
+      // Over the picture, the top bar and the dock take swipes as the picture does, whether or not the player turns with
+      // the phone: they move it between layouts, into the small window, or open Up next. Their buttons still take taps,
+      // and the timeline its sideways drags.
+      Widget swipes(Widget child) => GestureDetector(
+        onVerticalDragStart: (_) => _dragStarted(),
+        onVerticalDragUpdate: (details) => _dragBy(details.delta.dy, onPicture: true),
+        onVerticalDragEnd: (details) => _dragEnded(details.velocity.pixelsPerSecond.dy),
+        child: child,
+      );
+
       // Upright, under the picture: the title, the dock, and what plays next.
       Widget panel() => LayoutBuilder(
         builder: (context, constraints) {
@@ -1482,7 +1497,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               bottom: 0,
               child: Transform.translate(
                 offset: Offset(0, pulled),
-                // A swipe down on the title or the dock takes the picture to portrait full screen; the list scrolls.
+                // A swipe down on the title or the dock takes the picture to portrait full screen, and up full screen
+                // sideways, as on the picture; the list scrolls.
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onVerticalDragStart: (_) => _dragStarted(),
@@ -1539,7 +1555,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                                     ),
                                   ),
                                 ),
-                                Positioned(top: safe.top + 14, left: safe.left + side, right: safe.right + side, child: topBar),
+                                Positioned(top: safe.top + 14, left: safe.left + side, right: safe.right + side, child: swipes(topBar)),
                               ],
                             ),
                           ),
@@ -1551,7 +1567,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                           left: safe.left + side,
                           right: safe.right + side,
                           bottom: upNext == null ? safe.bottom + 14 : [safe.bottom + 14, MediaQuery.systemGestureInsetsOf(context).bottom].reduce((a, b) => a > b ? a : b),
-                          child: KeyedSubtree(key: _dockKey, child: dock),
+                          child: KeyedSubtree(key: _dockKey, child: swipes(dock)),
                         ),
                       ],
                     ),
@@ -1652,7 +1668,7 @@ enum PlayerDrag {
   /// Moves it back up (portrait full screen to upright).
   uncenter,
 
-  /// Grows it where it is toward full screen sideways (upright to full screen).
+  /// Grows it toward full screen sideways, its bottom edge staying put (upright to full screen).
   grow,
 
   /// Shrinks it back from full screen to upright.
@@ -1660,20 +1676,17 @@ enum PlayerDrag {
 
   /// Up next, once let go.
   upNext,
-
-  /// Nothing.
-  none,
 }
 
 /// What a drag [down] (or up) does in [layout], [onPicture] or below it, as in YouTube's player. Upright, down on the
-/// picture pulls it toward the small window and below it goes to portrait full screen, and up on the picture goes full
-/// screen sideways. In portrait full screen, up goes back to the top and down shrinks the player; a wide video full screen
+/// picture pulls it toward the small window and below it goes to portrait full screen, and up goes full screen
+/// sideways. In portrait full screen, up goes back to the top and down shrinks the player; a wide video full screen
 /// sideways goes back upright. In full screen in the video's own shape, down shrinks the player and up lists what plays
 /// next.
 @visibleForTesting
 PlayerDrag playerDrag(PlayerLayout layout, {required bool down, bool onPicture = true}) => switch ((layout, down)) {
   (PlayerLayout.upright, true) => onPicture ? PlayerDrag.pull : PlayerDrag.center,
-  (PlayerLayout.upright, false) => onPicture ? PlayerDrag.grow : PlayerDrag.none,
+  (PlayerLayout.upright, false) => PlayerDrag.grow,
   (PlayerLayout.centered, false) => PlayerDrag.uncenter,
   (PlayerLayout.fullScreenOfUpright, true) => PlayerDrag.shrink,
   (_, true) => PlayerDrag.minimize,
