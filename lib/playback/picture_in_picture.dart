@@ -96,8 +96,16 @@ class PictureInPicture {
   /// The player closed, or asks for a shape of its own. Back from the small window, a player that turns with the phone
   /// keeps the shape it had before (portrait or landscape) until the phone is turned to match; this ends that at once.
   Future<void> release() async {
-    if (!supported) return;
+    if (!_started) return;
     await _invoke<void>('release', null);
+  }
+
+  /// A player that turns with the phone goes full screen ([landscape]) or back upright by a swipe: the app keeps that
+  /// shape until the phone is held that way, then turns with it again. [release] ends it sooner. It works on phones
+  /// without picture in picture too.
+  Future<void> hold({required bool landscape}) async {
+    if (!_started) return;
+    await _invoke<void>('hold', {'landscape': landscape});
   }
 
   // No activity attached (or one going away) answers nothing; the next one asks again.

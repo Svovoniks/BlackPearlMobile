@@ -4,6 +4,7 @@ import '../app_model.dart';
 import '../connection/remote_link.dart';
 import '../storage/paired_pcs.dart';
 import 'pebbles.dart';
+import 'player_host.dart';
 import 'theme.dart';
 
 /// The sheet behind the PC chip: switch PCs, pair another, forget this one.
@@ -54,16 +55,24 @@ class _PcChooser extends StatelessWidget {
                 pc: pc,
                 selected: pc.pcId == current,
                 status: pc.pcId == current && connection != null ? connection.status : null,
-                onTap: () {
+                onTap: () async {
+                  final player = PlayerHost.maybeOf(context);
                   Navigator.of(context).pop();
-                  if (pc.pcId != current) model.select(pc);
+                  if (pc.pcId == current) return;
+                  // The phone's video plays through this PC's link: it stops first, while the PC can still hear where it got to.
+                  await player?.close();
+                  model.select(pc);
                 },
                 // Any PC can be forgotten from its own row, without switching to it first. Forgetting the one in use
                 // closes the sheet, as the remote moves on to another PC or to pairing; another one just leaves the list.
                 onForget: () async {
                   final confirmed = await _confirmForget(context, pc);
                   if (confirmed != true || !context.mounted) return;
-                  if (pc.pcId == current) Navigator.of(context).pop();
+                  final player = PlayerHost.maybeOf(context);
+                  if (pc.pcId == current) {
+                    Navigator.of(context).pop();
+                    await player?.close();
+                  }
                   await model.forget(pc);
                 },
               ),
@@ -71,8 +80,10 @@ class _PcChooser extends StatelessWidget {
             PebbleButton(
               label: 'Pair another PC',
               icon: Icons.qr_code_scanner_rounded,
-              onTap: () {
+              onTap: () async {
+                final player = PlayerHost.maybeOf(context);
                 Navigator.of(context).pop();
+                await player?.close();
                 model.requestPairing();
               },
             ),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' show DisplayFeatureType;
 
 import 'package:flutter/foundation.dart' show listEquals;
@@ -16,14 +17,24 @@ import '../storage/app_settings.dart';
 import 'app_prompts.dart' show confirmConvertAnyway;
 import 'pebbles.dart';
 import 'player_dock.dart';
+import 'player_host.dart' show PlayerExit, videoControllerFor;
 import 'player_options.dart';
 import 'theme.dart';
 
-/// The phone's own player, full screen. Leaving it stops the video here and saves where it got to on the PC.
+/// The phone's own player, full screen, or upright with the video at the top and its controls and what plays next
+/// under it (a wide video while the player turns with the phone). Swiped down, or left with Back, it shrinks into the
+/// small window ([PlayerHost]), which plays on; it pops with [PlayerExit.close] when the video should stop.
 class PlayerScreen extends StatefulWidget {
-  const PlayerScreen({super.key, required this.playback, required this.pcName, this.settings, this.onHandedToPc});
+  const PlayerScreen({super.key, required this.playback, required this.pcName, this.settings, this.onHandedToPc, this.from, this.miniRect});
   final PhonePlayback playback;
   final String pcName;
+
+  /// Where the player grows from: the small window it was opened from. Null slides it up from the bottom.
+  final Rect? from;
+
+  /// Where the small window will be on a screen of a size, for a video of a shape (width / height). Null where there is
+  /// none (the debug preview): swiping down then closes the player.
+  final Rect Function(Size screen, double aspect)? miniRect;
 
   /// Where Loop is kept between videos.
   final AppSettings? settings;
@@ -35,7 +46,7 @@ class PlayerScreen extends StatefulWidget {
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
 
-class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver {
+class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver, TickerProviderStateMixin {
   static const MethodChannel _display = MethodChannel('blackpearl/display');
 
   // The camera cutout's safe insets from Android, in logical pixels.
@@ -115,6 +126,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
     _changed();
+    // In from the small window it was opened from, or up from the bottom.
+    _towardMini = widget.from != null;
+    _away.addListener(_rebuild);
+    unawaited(_away.animateTo(0, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic).whenComplete(() => _growFrom = null));
   }
 
   @override
@@ -128,9 +143,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (pip.onDismissed == _pipDismissed) pip.onDismissed = null;
     if (pip.onShown == playback.pictureInPictureShown) pip.onShown = null;
     if (pip.onReady == _activityAttached) pip.onReady = null;
-    // Leaving the player: leaving the app no longer moves anything to a small window.
-    unawaited(pip.update(wanted: false));
+    // Leaving the player: leaving the app no longer moves anything to a small window, unless the video went to the app's
+    // own small window, which says what it wants itself.
+    if (!_minimizing) unawaited(pip.update(wanted: false));
     unawaited(pip.release());
+    if (_fast) unawaited(_player?.setRate(1));
+    _away.dispose();
+    _flashTimer?.cancel();
     playback.removeListener(_changed);
     playback.notice.removeListener(_notice);
     playback.convertOffer.removeListener(_convertOffered);
@@ -161,7 +180,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final player = playback.player;
     if (!identical(player, _player)) {
       _player = player;
-      _controller = player == null ? null : VideoController(player);
+      _controller = player == null ? null : videoControllerFor(player);
+      _fast = false;
       // A new player gets a new picture, whose subtitles start where they rest.
       _videoKey = GlobalKey<VideoState>();
       _subtitleLift = -1;
@@ -174,11 +194,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         void sized(Object? _) {
           _syncPip();
           _syncShape();
+          _rebuild();
         }
 
         void tracks(Object? _) {
           unawaited(_readTracks());
           _syncShape();
+          _rebuild();
         }
 
         _playerSubscriptions
@@ -257,7 +279,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   // knows nothing of what the player asked of the last one: the player asks again.
   void _activityAttached() {
     _syncPip();
-    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
+    _applySystemUi();
     if (_orientations.isNotEmpty) unawaited(SystemChrome.setPreferredOrientations(_orientations));
   }
 
@@ -292,7 +314,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final stack = _stackKey.currentContext?.findRenderObject() as RenderBox?;
     final dock = _dockKey.currentContext?.findRenderObject() as RenderBox?;
     double? above;
-    if (stack != null && dock != null && stack.hasSize && dock.hasSize) {
+    // Upright, the dock is under the video, and the message has the bottom of the screen.
+    if (stack != null && dock != null && stack.hasSize && dock.hasSize && _uprightShown != true) {
       above = stack.size.height - dock.localToGlobal(Offset.zero, ancestor: stack).dy + 8;
     }
     final side = MediaQuery.sizeOf(context).width > 640 ? (MediaQuery.sizeOf(context).width - 560) / 2 : 16.0;
@@ -307,8 +330,53 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       );
   }
 
-  // Leaving pops the screen; whoever opened it then stops the phone's player, once its picture is off screen.
-  void _leave() => Navigator.of(context).pop();
+  // ---- Leaving: to the small window, which plays on, or closed ----
+
+  // 0 with the player on screen; 1 shrunk into the small window ([_towardMini]) or slid off the bottom of the screen, as
+  // it opens and closes.
+  late final AnimationController _away = AnimationController(vsync: this, value: 1);
+  bool _towardMini = false;
+  bool _leaving = false;
+  // Left for the small window, which takes picture in picture over.
+  bool _minimizing = false;
+
+  // Where the player grows from as it opens, out of the small window; then where the small window is now, which it shrinks
+  // into (in the phone's shape now, which may have turned since).
+  late Rect? _growFrom = widget.from;
+  Rect _awayRect(Size size) => _growFrom ?? widget.miniRect?.call(size, _aspect) ?? (Offset(0, size.height) & size);
+
+  /// Down into the small window, which plays on. Without one, the player closes.
+  Future<void> _minimize() async {
+    if (_leaving) return;
+    if (widget.miniRect == null) return _close();
+    _leaving = _minimizing = true;
+    _growFrom = null;
+    _hideTimer?.cancel();
+    _holdEnded();
+    setState(() {
+      _menu = null;
+      _towardMini = true;
+    });
+    if (_controller != null) {
+      await _away.animateTo(1, duration: Duration(milliseconds: 60 + (200 * (1 - _away.value)).round()), curve: Curves.easeOutCubic);
+    }
+    if (mounted) Navigator.of(context).pop(PlayerExit.minimize);
+  }
+
+  /// Off the bottom of the screen; the video stops once it is gone.
+  Future<void> _close() async {
+    if (_leaving) return;
+    _leaving = true;
+    _holdEnded();
+    // The video waits while the screen slides away.
+    unawaited(_player?.pause());
+    setState(() => _towardMini = false);
+    await _away.animateTo(1, duration: const Duration(milliseconds: 240), curve: Curves.easeInCubic);
+    if (mounted) Navigator.of(context).pop(PlayerExit.close);
+  }
+
+  // Back from the player: to the small window, as YouTube's does; a video that failed has nothing to keep.
+  void _back() => playback.phase == PhonePlaybackPhase.failed ? unawaited(_close()) : unawaited(_minimize());
 
   Future<void> _continueOnPc() async {
     if (_handing) return;
@@ -321,7 +389,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       return;
     }
     widget.onHandedToPc?.call();
-    Navigator.of(context).pop();
+    _leaving = true;
+    Navigator.of(context).pop(PlayerExit.close);
   }
 
   void _options([PlayerOptionsTab tab = PlayerOptionsTab.audio]) {
@@ -478,6 +547,178 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     });
   }
 
+  // ---- Swipes, pinches and holds on the picture, as in YouTube's player ----
+
+  // How the picture fills the screen: whole (contain), or zoomed to fill it (cover), by a pinch.
+  BoxFit _fit = BoxFit.contain;
+  // Held down: the video plays at twice the speed until the finger lifts.
+  bool _fast = false;
+  // A word over the picture for a moment, such as "Zoomed to fill".
+  String? _flashText;
+  Timer? _flashTimer;
+
+  double _dragDy = 0;
+  bool _pinching = false;
+  double _pinch = 1;
+  // This drag shrinks the player toward the small window as it goes.
+  bool _dragsAway = false;
+
+  // The video's size as last known: while the next episode or another stream opens, the one before's, so the layout
+  // doesn't jump between upright and full screen meanwhile.
+  (double, double) _knownSize = (0.0, 0.0);
+  (double, double) get _shownSize {
+    final state = _player?.state;
+    final size = state == null ? (0.0, 0.0) : shownSize(state.tracks.video, state.track.video.id, state.width, state.height);
+    if (size.$1 > 0 && size.$2 > 0) _knownSize = size;
+    return _knownSize;
+  }
+
+  bool get _wide {
+    final (width, height) = _shownSize;
+    return width > 0 && height > 0 && width > height;
+  }
+
+  double get _aspect {
+    final (width, height) = _shownSize;
+    return width > 0 && height > 0 ? width / height : 16 / 9;
+  }
+
+  bool get _follows => widget.settings?.followPhoneRotation ?? false;
+
+  // A wide video full screen in landscape while the player turns with the phone: a swipe down takes it back upright.
+  bool get _fullScreenOfUpright => _follows && _wide && !_portrait;
+  bool get _portrait {
+    final size = MediaQuery.sizeOf(context);
+    return size.height > size.width;
+  }
+
+  void _flash(String text) {
+    _flashTimer?.cancel();
+    setState(() => _flashText = text);
+    _flashTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (mounted) setState(() => _flashText = null);
+    });
+  }
+
+  void _scaleStart(ScaleStartDetails details) {
+    _dragDy = 0;
+    _pinch = 1;
+    _pinching = details.pointerCount > 1;
+    _dragsAway = false;
+  }
+
+  void _scaleUpdate(ScaleUpdateDetails details) {
+    if (_leaving) return;
+    if (details.pointerCount > 1) {
+      if (!_pinching) {
+        _pinching = true;
+        if (_dragsAway) _settleBack();
+      }
+      _pinch = details.scale;
+      return;
+    }
+    if (_pinching) return;
+    _dragDy += details.focalPointDelta.dy;
+    // Down drags the player toward the small window, which it follows; let go, it goes there or comes back.
+    if (swipeDownMinimizes(fullScreenOfUpright: _fullScreenOfUpright) && widget.miniRect != null && _controller != null) {
+      if (!_dragsAway && _dragDy > 0) {
+        _dragsAway = true;
+        _growFrom = null;
+        _hideTimer?.cancel();
+        setState(() {
+          _towardMini = true;
+          _menu = null;
+        });
+      }
+      if (_dragsAway) _away.value = (_dragDy / (MediaQuery.sizeOf(context).height * 0.55)).clamp(0.0, 1.0);
+    }
+  }
+
+  void _scaleEnd(ScaleEndDetails details) {
+    if (_leaving) return;
+    if (_pinching) {
+      _pinching = false;
+      // Upright, the picture already fills its strip.
+      if (_pinch > 1.08 && _fit != BoxFit.cover && _uprightShown != true) {
+        setState(() => _fit = BoxFit.cover);
+        _flash('Zoomed to fill');
+      } else if (_pinch < 0.93 && _fit != BoxFit.contain) {
+        setState(() => _fit = BoxFit.contain);
+        _flash('Original size');
+      }
+      return;
+    }
+    final velocity = details.velocity.pixelsPerSecond.dy;
+    if (_dragsAway) {
+      _dragsAway = false;
+      if (_away.value > 0.2 || velocity > 700) {
+        unawaited(_minimize());
+      } else {
+        _settleBack();
+      }
+      return;
+    }
+    switch (swipeOf(_dragDy, velocity)) {
+      case Swipe.down when _fullScreenOfUpright:
+        _fullScreen(false);
+      case Swipe.down:
+        // The preview has no small window; a short drag down that didn't move the player.
+        break;
+      case Swipe.up when _uprightShown == true:
+        _fullScreen(true);
+      case Swipe.up when playback.link.features.contains('queues'):
+        _options(PlayerOptionsTab.upNext);
+      case _:
+        break;
+    }
+  }
+
+  void _settleBack() {
+    _dragsAway = false;
+    unawaited(_away.animateTo(0, duration: const Duration(milliseconds: 200), curve: Curves.easeOutCubic));
+  }
+
+  // Full screen, or back upright, for a player that turns with the phone: it keeps that shape until the phone is turned to
+  // match, then turns with it again.
+  void _fullScreen(bool on) {
+    unawaited(pip.hold(landscape: on));
+    _hideTimer?.cancel();
+    if (_controlsShown) setState(() => _controlsShown = false);
+  }
+
+  void _holdStarted(LongPressStartDetails _) {
+    final player = _player;
+    if (player == null || _switchingEpisode || !_playing || _leaving) return;
+    unawaited(HapticFeedback.selectionClick());
+    setState(() => _fast = true);
+    unawaited(player.setRate(2));
+  }
+
+  void _holdEnded() {
+    if (!_fast) return;
+    _fast = false;
+    unawaited(_player?.setRate(1));
+    if (mounted) setState(() {});
+  }
+
+  // Upright with the status bar, full screen without the bars.
+  bool? _uprightShown;
+
+  void _noteLayout(bool upright) {
+    if (_uprightShown == upright) return;
+    final first = _uprightShown == null;
+    _uprightShown = upright;
+    // Another layout: subtitles rest elsewhere, and a zoom is for full screen only.
+    _subtitleLift = -1;
+    if (upright) _fit = BoxFit.contain;
+    if (!first || upright) WidgetsBinding.instance.addPostFrameCallback((_) => _applySystemUi());
+  }
+
+  void _applySystemUi() {
+    if (!mounted) return;
+    unawaited(SystemChrome.setEnabledSystemUIMode(_uprightShown == true ? SystemUiMode.edgeToEdge : SystemUiMode.immersiveSticky));
+  }
+
   void _openMenu(DockMenu menu) {
     _hideTimer?.cancel();
     setState(() {
@@ -632,10 +873,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   // Subtitles move up while the dock shows, rather than sit under it.
   double _subtitleLift = -1;
 
-  void _placeSubtitles(bool shown) {
+  void _placeSubtitles(bool shown, {bool upright = false}) {
     final stack = _stackKey.currentContext?.findRenderObject() as RenderBox?;
     final dock = _dockKey.currentContext?.findRenderObject() as RenderBox?;
-    var lift = 24.0;
+    // Upright, the strip is short and has nothing over its bottom.
+    var lift = upright ? 8.0 : 24.0;
     if (shown && stack != null && dock != null && stack.hasSize && dock.hasSize) {
       final top = dock.localToGlobal(Offset.zero, ancestor: stack).dy;
       lift = stack.size.height - top + 12;
@@ -659,65 +901,90 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final inPip = pip.active.value;
     final pending = playback.pending.value;
     final upNext = playback.upNext.value;
+    // A wide video held upright, while the player turns with the phone: the video at the top, and the rest under it.
+    final upright = portrait && _wide && _follows && controller != null && player != null;
+    _noteLayout(upright);
     final shown = _controlsShown || upNext != null || _menu != null;
     final side = portrait ? 14.0 : 22.0;
+    final away = _away.value;
+    final queues = playback.link.features.contains('queues');
+
+    Widget continueButton({required bool compact}) => Tooltip(
+      message: 'Continue on ${widget.pcName}',
+      child: Pebble(
+        height: 44,
+        width: compact ? 44 : null,
+        enabled: !_handing && stream != null,
+        onTap: _continueOnPc,
+        semanticLabel: 'Continue on ${widget.pcName}',
+        padding: compact ? EdgeInsets.zero : const EdgeInsets.symmetric(horizontal: 16),
+        // In portrait the title needs the room; the button keeps its place as an icon.
+        child: compact
+            ? (_handing
+                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Palette.ink))
+                  : const Icon(Icons.desktop_windows_outlined, size: 20))
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.desktop_windows_outlined, size: 19),
+                  const SizedBox(width: 8),
+                  Text(_handing ? 'Starting…' : 'Continue on PC', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                ],
+              ),
+      ),
+    );
+
+    Widget pipButton({double extent = 44}) => Pebble(
+      width: extent,
+      height: extent,
+      onTap: () => unawaited(pip.enter()),
+      semanticLabel: 'Picture in picture',
+      child: const Icon(Icons.picture_in_picture_alt_rounded, size: 21),
+    );
+
+    Widget minimizeButton({double extent = 44}) => Pebble(
+      width: extent,
+      height: extent,
+      onTap: () => unawaited(_minimize()),
+      semanticLabel: 'Minimize',
+      child: const Icon(Icons.keyboard_arrow_down_rounded, size: 28),
+    );
+
+    Widget titleBlock(double size, {int lines = 1}) => Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(title, maxLines: lines, overflow: TextOverflow.ellipsis, style: display(size)),
+        if (stream?.detail != null)
+          Text(
+            stream!.detail!,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Color(0xC7FFFFFF), fontSize: 12.5),
+          ),
+      ],
+    );
 
     Widget body() {
       final topBar = Row(
         children: [
-          Pebble(width: 44, height: 44, onTap: _leave, semanticLabel: 'Back', child: const Icon(Icons.arrow_back_rounded)),
+          minimizeButton(),
           const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: display(portrait ? 19 : 20)),
-                if (stream?.detail != null)
-                  Text(
-                    stream!.detail!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Color(0xC7FFFFFF), fontSize: 12.5),
-                  ),
-              ],
-            ),
-          ),
-          if (pip.supported) ...[
+          Expanded(child: titleBlock(portrait ? 19 : 20)),
+          // Back upright, for a wide video full screen in a player that turns with the phone.
+          if (_follows && _wide && !portrait) ...[
             const SizedBox(width: 10),
             Pebble(
               width: 44,
               height: 44,
-              onTap: () => unawaited(pip.enter()),
-              semanticLabel: 'Picture in picture',
-              child: const Icon(Icons.picture_in_picture_alt_rounded, size: 21),
+              onTap: () => _fullScreen(false),
+              semanticLabel: 'Exit full screen',
+              child: const Icon(Icons.fullscreen_exit_rounded, size: 24),
             ),
           ],
+          if (pip.supported) ...[const SizedBox(width: 10), pipButton()],
           const SizedBox(width: 10),
-          Tooltip(
-            message: 'Continue on ${widget.pcName}',
-            child: Pebble(
-              height: 44,
-              width: narrow ? 44 : null,
-              enabled: !_handing && stream != null,
-              onTap: _continueOnPc,
-              semanticLabel: 'Continue on ${widget.pcName}',
-              padding: narrow ? EdgeInsets.zero : const EdgeInsets.symmetric(horizontal: 16),
-              // In portrait the title needs the room; the button keeps its place as an icon.
-              child: narrow
-                  ? (_handing
-                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Palette.ink))
-                        : const Icon(Icons.desktop_windows_outlined, size: 20))
-                  : Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.desktop_windows_outlined, size: 19),
-                        const SizedBox(width: 8),
-                        Text(_handing ? 'Starting…' : 'Continue on PC', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                      ],
-                    ),
-            ),
-          ),
+          continueButton(compact: narrow),
         ],
       );
 
@@ -785,7 +1052,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               // A film outside any queue has nothing to shuffle.
               shuffle: playback.canShuffle && playback.inList ? playback.shuffle : null,
               onShuffle: _toggleShuffle,
-              onUpNext: playback.link.features.contains('queues') ? () => _options(PlayerOptionsTab.upNext) : null,
+              // Upright, what plays next is listed under the dock already.
+              onUpNext: queues && !upright ? () => _options(PlayerOptionsTab.upNext) : null,
             );
 
       // The open chip's menu sits above the dock, starting where its chip starts.
@@ -804,131 +1072,323 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }
 
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _placeSubtitles(shown);
+        if (mounted) _placeSubtitles(shown && !upright, upright: upright);
       });
+
+      // Where the picture is: the whole screen, or the strip at the top; on its way to the small window as it shrinks.
+      final stripHeight = upright ? math.min(size.width / _aspect, size.height * 0.4) : 0.0;
+      final videoRect = upright ? Rect.fromLTWH(0, safe.top, size.width, stripHeight) : Offset.zero & size;
+      final shrink = _towardMini ? Curves.easeOut.transform(away) : 0.0;
+      final pictureRect = _towardMini && away > 0 ? Rect.lerp(videoRect, _awayRect(size), shrink)! : videoRect;
+      // Everything but the picture fades as it shrinks, quickly, so the small window is the picture alone.
+      final rest = _towardMini ? (1 - away * 3).clamp(0.0, 1.0) : 1.0;
+
+      final picture = Stack(
+        fit: StackFit.expand,
+        children: [
+          Video(key: _videoKey, controller: controller!, controls: NoVideoControls, fill: Colors.black, fit: _fit),
+          if (playback.heldPicture.value case final held?)
+            IgnorePointer(
+              child: ColoredBox(
+                color: Colors.black,
+                child: FittedBox(
+                  fit: _fit,
+                  clipBehavior: Clip.hardEdge,
+                  child: SizedBox(width: held.aspectRatio * 1000, height: 1000, child: RawImage(image: held.image, fit: BoxFit.fill)),
+                ),
+              ),
+            ),
+          // Taps show or hide the controls and double taps on a side seek (see _tapUp); a swipe down shrinks the player,
+          // up goes full screen or lists what plays next, a pinch zooms, and holding plays at twice the speed.
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapUp: _tapUp,
+              onLongPressStart: _holdStarted,
+              onLongPressEnd: (_) => _holdEnded(),
+              onScaleStart: _scaleStart,
+              onScaleUpdate: _scaleUpdate,
+              onScaleEnd: _scaleEnd,
+            ),
+          ),
+          IgnorePointer(
+            child: StreamBuilder<bool>(
+              stream: player!.stream.buffering,
+              initialData: player.state.buffering,
+              builder: (context, buffering) => buffering.data == true && pending == null && !_heldQuietly && !_towardMini
+                  ? const Center(
+                      child: SizedBox(width: 36, height: 36, child: CircularProgressIndicator(color: Palette.accent, strokeWidth: 2.5)),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ),
+          if (_rippleSeconds != 0) _SeekRipple(seconds: _rippleSeconds),
+          if (_fast || _flashText != null)
+            Positioned(
+              top: upright ? 12 : safe.top + 72,
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: Center(child: _Flash(text: _fast ? '2× speed' : _flashText!, icon: _fast ? Icons.fast_forward_rounded : null)),
+              ),
+            ),
+          // Upright, the picture's own buttons: down to the small window, picture in picture and full screen.
+          if (upright)
+            IgnorePointer(
+              ignoring: !shown || away > 0,
+              child: AnimatedOpacity(
+                opacity: shown ? rest : 0,
+                duration: const Duration(milliseconds: 180),
+                child: Stack(
+                  children: [
+                    const Positioned(
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      height: 72,
+                      child: IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Color(0x8A000000), Color(0x00000000)],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(left: 8, top: 8, child: minimizeButton(extent: 40)),
+                    if (pip.supported) Positioned(right: 8, top: 8, child: pipButton(extent: 40)),
+                    Positioned(
+                      right: 8,
+                      bottom: 8,
+                      child: Pebble(
+                        width: 40,
+                        height: 40,
+                        onTap: () => _fullScreen(true),
+                        semanticLabel: 'Full screen',
+                        child: const Icon(Icons.fullscreen_rounded, size: 24),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      );
+
+      // Upright, under the picture: the title, the dock, and what plays next.
+      Widget panel() => LayoutBuilder(
+        builder: (context, constraints) {
+          final header = Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 12, 0),
+            child: Row(
+              children: [
+                Expanded(child: titleBlock(19, lines: 2)),
+                const SizedBox(width: 10),
+                continueButton(compact: true),
+              ],
+            ),
+          );
+          final controls = Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+            child: KeyedSubtree(key: _dockKey, child: dock),
+          );
+          // On a short screen the list has no room; the rest scrolls.
+          if (!queues || constraints.maxHeight < 440) {
+            return SingleChildScrollView(
+              padding: EdgeInsets.only(bottom: safe.bottom + 12),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [header, controls]),
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              header,
+              controls,
+              const SizedBox(height: 10),
+              Expanded(
+                child: MediaQuery.removePadding(
+                  context: context,
+                  removeTop: true,
+                  child: Padding(
+                    padding: EdgeInsets.only(bottom: safe.bottom),
+                    child: UpNextList(key: ValueKey(stream?.id), playback: playback, inSheet: false),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      );
 
       return Stack(
         key: _stackKey,
         fit: StackFit.expand,
         children: [
-          Video(key: _videoKey, controller: controller!, controls: NoVideoControls, fill: Colors.black),
-          if (playback.heldPicture.value case final held?)
-            IgnorePointer(
-              child: ColoredBox(
-                color: Colors.black,
-                child: Center(
-                  child: AspectRatio(aspectRatio: held.aspectRatio, child: RawImage(image: held.image, fit: BoxFit.fill)),
-                ),
-              ),
+          IgnorePointer(child: ColoredBox(color: (upright ? Palette.canvas : Colors.black).withValues(alpha: _towardMini ? 1 - away : 1))),
+          if (upright)
+            Positioned(
+              top: videoRect.bottom,
+              left: safe.left,
+              right: safe.right,
+              bottom: 0,
+              child: IgnorePointer(ignoring: away > 0, child: Opacity(opacity: rest, child: panel())),
             ),
-          // Taps anywhere on the picture show or hide the controls; double taps on a side seek (see _tapUp).
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapUp: _tapUp,
-            ),
+          Positioned.fromRect(
+            rect: pictureRect,
+            child: ClipRRect(borderRadius: BorderRadius.circular(12 * shrink), child: picture),
           ),
-          if (player != null)
+          if (!upright)
             IgnorePointer(
-              child: StreamBuilder<bool>(
-                stream: player.stream.buffering,
-                initialData: player.state.buffering,
-                builder: (context, buffering) => buffering.data == true && pending == null && !_heldQuietly
-                    ? const Center(
-                        child: SizedBox(width: 36, height: 36, child: CircularProgressIndicator(color: Palette.accent, strokeWidth: 2.5)),
-                      )
-                    : const SizedBox.shrink(),
-              ),
-            ),
-          if (_rippleSeconds != 0) _SeekRipple(seconds: _rippleSeconds),
-          IgnorePointer(
-            ignoring: !shown,
-            child: AnimatedOpacity(
-              opacity: shown ? 1 : 0,
-              duration: const Duration(milliseconds: 180),
-              child: Stack(
-                children: [
-                  // A menu dims the picture, and a tap on it closes the menu.
-                  if (_menu != null)
-                    Positioned.fill(
-                      child: GestureDetector(
-                        onTap: _closeMenu,
-                        child: const ColoredBox(color: Color(0x52000000)),
-                      ),
-                    ),
-                  AnimatedOpacity(
-                    opacity: _menu == null ? 1 : 0,
-                    duration: const Duration(milliseconds: 150),
-                    child: IgnorePointer(
-                      ignoring: _menu != null,
-                      child: Stack(
-                        children: [
-                          const Positioned(
-                            left: 0,
-                            right: 0,
-                            top: 0,
-                            height: 130,
-                            child: IgnorePointer(
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [Color(0x9E000000), Color(0x00000000)],
+              ignoring: !shown || away > 0,
+              child: Opacity(
+                opacity: rest,
+                child: AnimatedOpacity(
+                  opacity: shown ? 1 : 0,
+                  duration: const Duration(milliseconds: 180),
+                  child: Stack(
+                    children: [
+                      // A menu dims the picture, and a tap on it closes the menu.
+                      if (_menu != null)
+                        Positioned.fill(
+                          child: GestureDetector(
+                            onTap: _closeMenu,
+                            child: const ColoredBox(color: Color(0x52000000)),
+                          ),
+                        ),
+                      AnimatedOpacity(
+                        opacity: _menu == null ? 1 : 0,
+                        duration: const Duration(milliseconds: 150),
+                        child: IgnorePointer(
+                          ignoring: _menu != null,
+                          child: Stack(
+                            children: [
+                              const Positioned(
+                                left: 0,
+                                right: 0,
+                                top: 0,
+                                height: 130,
+                                child: IgnorePointer(
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      gradient: LinearGradient(
+                                        begin: Alignment.topCenter,
+                                        end: Alignment.bottomCenter,
+                                        colors: [Color(0x9E000000), Color(0x00000000)],
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
+                              Positioned(top: safe.top + 14, left: safe.left + side, right: safe.right + side, child: topBar),
+                            ],
                           ),
-                          Positioned(top: safe.top + 14, left: safe.left + side, right: safe.right + side, child: topBar),
-                        ],
+                        ),
                       ),
-                    ),
+                      // As far from the bottom edge as the top bar is from the top (see controlInsets on the gesture strip).
+                      // The up-next card's timeline is its last row, and takes touches down to 4 dp above the card's
+                      // bottom: the card rises as far as it takes to keep that drag above the gesture strip.
+                      Positioned(
+                        left: safe.left + side,
+                        right: safe.right + side,
+                        bottom: upNext == null ? safe.bottom + 14 : [safe.bottom + 14, MediaQuery.systemGestureInsetsOf(context).bottom].reduce((a, b) => a > b ? a : b),
+                        child: KeyedSubtree(key: _dockKey, child: dock),
+                      ),
+                    ],
                   ),
-                  // As far from the bottom edge as the top bar is from the top (see controlInsets on the gesture strip).
-                  // The up-next card's timeline is its last row, and takes touches down to 4 dp above the card's
-                  // bottom: the card rises as far as it takes to keep that drag above the gesture strip.
-                  Positioned(
-                    left: safe.left + side,
-                    right: safe.right + side,
-                    bottom: upNext == null ? safe.bottom + 14 : [safe.bottom + 14, MediaQuery.systemGestureInsetsOf(context).bottom].reduce((a, b) => a > b ? a : b),
-                    child: KeyedSubtree(key: _dockKey, child: dock),
-                  ),
-                  ?menu,
-                ],
+                ),
               ),
             ),
-          ),
+          // Upright, a menu dims everything else, and a tap anywhere closes it.
+          if (upright && _menu != null)
+            Positioned.fill(
+              child: GestureDetector(
+                onTap: _closeMenu,
+                child: const ColoredBox(color: Color(0x52000000)),
+              ),
+            ),
+          ?menu,
           if (pending?.episode != null)
             Positioned(
-              top: safe.top + 72,
+              top: upright ? videoRect.top + 12 : safe.top + 72,
               left: 0,
               right: 0,
               child: IgnorePointer(
-                child: Center(child: _PendingChip(text: pending!.label)),
+                child: Opacity(opacity: rest, child: Center(child: _PendingChip(text: pending!.label))),
               ),
             ),
         ],
       );
     }
 
+    final Widget content = switch (playback.phase) {
+      // The small window shows the picture alone; its own buttons replace the controls.
+      _ when inPip && controller != null => Video(key: ObjectKey(controller), controller: controller, controls: NoVideoControls, fill: Colors.black),
+      PhonePlaybackPhase.failed => _Problem(message: playback.error ?? "The video didn't open.", onBack: () => unawaited(_close()), insets: safe),
+      _ when controller == null || player == null => _Opening(title: title, onBack: () => unawaited(_minimize()), insets: safe),
+      _ => body(),
+    };
+    final video = controller != null && player != null && !inPip && playback.phase != PhonePlaybackPhase.failed;
     return PopScope(
+      // Back shrinks the player into the small window, as YouTube's does; the video plays on there.
+      canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        // The video waits while the screen slides away.
-        if (didPop) unawaited(_player?.pause());
+        if (!didPop) _back();
       },
       child: Scaffold(
-        backgroundColor: Colors.black,
-        body: switch (playback.phase) {
-          // The small window shows the picture alone; its own buttons replace the controls.
-          _ when inPip && controller != null => Video(key: ObjectKey(controller), controller: controller, controls: NoVideoControls, fill: Colors.black),
-          PhonePlaybackPhase.failed => _Problem(message: playback.error ?? "The video didn't open.", onBack: _leave, insets: safe),
-          _ when controller == null || player == null => _Opening(title: title, onBack: _leave, insets: safe),
-          _ => body(),
-        },
+        backgroundColor: Colors.transparent,
+        body: video && _towardMini
+            ? content
+            // Sliding in from the bottom or out of it; and, with no picture to shrink, fading toward the small window.
+            : _towardMini
+            ? Opacity(opacity: 1 - _away.value, child: ColoredBox(color: Colors.black, child: content))
+            : Transform.translate(
+                offset: Offset(0, _away.value * size.height),
+                child: ColoredBox(color: Colors.black, child: content),
+              ),
       ),
     );
   }
+}
+
+/// A swipe on the picture, by how far ([dy], down positive) and how fast ([velocity]) it went.
+enum Swipe { up, down, none }
+
+@visibleForTesting
+Swipe swipeOf(double dy, double velocity) {
+  final down = dy > 50 || velocity > 600;
+  final up = dy < -50 || velocity < -600;
+  if (down == up) return Swipe.none;
+  return down ? Swipe.down : Swipe.up;
+}
+
+/// Whether a swipe down shrinks the player into the small window. In a wide video full screen while the player turns with
+/// the phone, it takes the player back upright instead, as YouTube's does; a second one then shrinks it.
+@visibleForTesting
+bool swipeDownMinimizes({required bool fullScreenOfUpright}) => !fullScreenOfUpright;
+
+/// A word over the picture for a moment: the speed while it is held, or the zoom a pinch chose.
+class _Flash extends StatelessWidget {
+  const _Flash({required this.text, this.icon});
+  final String text;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: const ShapeDecoration(color: Color(0xCC000000), shape: StadiumBorder()),
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(14, 7, 14, 7),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(text, style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w600)),
+          if (icon != null) ...[const SizedBox(width: 6), Icon(icon, color: Colors.white, size: 18)],
+        ],
+      ),
+    ),
+  );
 }
 
 /// The timeline, following the player's position, length and buffer.
