@@ -30,6 +30,7 @@ import 'ui/app_prompts.dart';
 import 'ui/home_shell.dart';
 import 'ui/pairing_screen.dart';
 import 'ui/pc_chooser.dart';
+import 'ui/player_host.dart';
 import 'ui/theme.dart';
 import 'ui/update_banner.dart';
 import 'update/android_update_platform.dart';
@@ -199,17 +200,29 @@ Future<List<String>> _abis() async {
   return const [plainApkAbi];
 }
 
-class BlackPearlApp extends StatelessWidget {
+class BlackPearlApp extends StatefulWidget {
   const BlackPearlApp({super.key, required this.model, this.updater});
   final AppModel model;
   final AppUpdater? updater;
+
+  @override
+  State<BlackPearlApp> createState() => _BlackPearlAppState();
+}
+
+class _BlackPearlAppState extends State<BlackPearlApp> {
+  final GlobalKey<NavigatorState> _navigator = GlobalKey();
+  final PlayerRouteObserver _routes = PlayerRouteObserver();
 
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'BlackPearl',
     debugShowCheckedModeBanner: false,
     theme: buildTheme(),
-    home: Root(model: model, updater: updater),
+    navigatorKey: _navigator,
+    navigatorObservers: [_routes],
+    // The phone's player sits above every page, so its small window stays while the user browses.
+    builder: (context, child) => PlayerHost(navigator: _navigator, observer: _routes, child: child!),
+    home: Root(model: widget.model, updater: widget.updater),
   );
 }
 
@@ -313,6 +326,8 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
       if (await confirmPairLink(context, link) && mounted) {
         // The phone's player, if open, goes first: the pairing replaces the link it plays through. It is off screen
         // before its player is let go.
+        await PlayerHost.maybeOf(context)?.close();
+        if (!mounted) return;
         final navigator = Navigator.of(context);
         if (navigator.canPop()) {
           navigator.popUntil((route) => route.isFirst);

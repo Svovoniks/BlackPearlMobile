@@ -11,7 +11,7 @@ import '../protocol/library.dart';
 import '../update/app_update.dart';
 import 'library_screen.dart';
 import 'mini_remote_bar.dart';
-import 'player_screen.dart';
+import 'player_host.dart';
 import 'remote_screen.dart';
 import 'search_screen.dart';
 import 'settings_screen.dart';
@@ -51,7 +51,6 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   late int _tab = widget.initialTab;
-  bool _playerOpen = false;
 
   // The tabs shown before this one, the last most recent, each once: the system's Back goes back through them. The
   // Remote is where they start, so reaching it forgets them, and its Back closes the app.
@@ -84,6 +83,11 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   void dispose() {
+    // The tabs go (the pairing screen takes their place): so does the phone's video, while the link it plays through is
+    // still there to hear where it got to.
+    final hosted = _hostedPlayback;
+    if (hosted != null && identical(_host?.playback, hosted)) unawaited(_host?.close());
+    _host?.stopFollowingBottomBar(link);
     _playbackChanged.dispose();
     _libraryTop.dispose();
     _searchChosen.dispose();
@@ -103,30 +107,52 @@ class _HomeShellState extends State<HomeShell> {
     ?..hideCurrentSnackBar()
     ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 6)));
 
+  // The phone's player lives above the pages (PlayerHost), so its small window plays on over every one of them.
+  PlayerHostState? _host;
+  PhonePlayback? _hostedPlayback;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _host = PlayerHost.maybeOf(context)?..followBottomBar(link, () => MiniRemoteBar.shows(link));
+  }
+
+  @override
+  void didUpdateWidget(HomeShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Another PC: the video of the last one went with its link.
+    if (!identical(oldWidget.connection, widget.connection)) {
+      _host?.stopFollowingBottomBar(oldWidget.connection);
+      _host?.followBottomBar(link, () => MiniRemoteBar.shows(link));
+    }
+    final hosted = _hostedPlayback;
+    if (hosted != null && !identical(hosted, playback)) {
+      _host?.drop(hosted);
+      _hostedPlayback = null;
+    }
+  }
+
   Future<void> _openPlayer(Future<void> Function(PhonePlayback playback) start) async {
     final playback = this.playback;
     if (playback == null) {
       _say("This phone can't play videos.");
       return;
     }
-    if (_playerOpen) return;
-    _playerOpen = true;
-    final viewing = playback.startViewing();
-    final opened = start(playback);
-    await Navigator.of(context).push(MaterialPageRoute<void>(
-      fullscreenDialog: true,
-      builder: (_) => PlayerScreen(playback: playback, pcName: link.pcName, settings: widget.model.settings, onHandedToPc: () => _showTab(HomeShell.remoteTab)),
-    ));
-    _playerOpen = false;
-    // Left while it was still opening: a request still waiting for the link is not sent any more (Watch here would
-    // stop the PC's video for a player that is gone).
-    playback.cancelOpening(viewing);
-    await opened;
-    // The player is off screen now, so its picture can go.
-    await playback.stop(viewing: viewing);
-    // The PC saves the last report a moment after it arrives.
-    await Future<void>.delayed(const Duration(milliseconds: 600));
-    if (mounted) _playbackChanged.value++;
+    final host = _host;
+    if (host == null) return;
+    _hostedPlayback = playback;
+    await host.open(
+      playback: playback,
+      start: start,
+      pcName: link.pcName,
+      settings: widget.model.settings,
+      onHandedToPc: () => _showTab(HomeShell.remoteTab),
+      onClosed: () async {
+        // The PC saves the last report a moment after it arrives.
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        if (mounted) _playbackChanged.value++;
+      },
+    );
   }
 
   late final LibraryActions _actions = LibraryActions(
@@ -139,6 +165,8 @@ class _HomeShellState extends State<HomeShell> {
     },
     playOnPc: (entry, {bool fromStart = false, QueueRef? queue}) async {
       unawaited(widget.model.settings.setPlayOnPc(true));
+      // The PC plays it now: the phone's video, in its small window, stops.
+      await _host?.close();
       try {
         await link.ask('play', {
           'id': entry.id,

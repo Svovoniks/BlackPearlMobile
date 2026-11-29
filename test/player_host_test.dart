@@ -1,0 +1,328 @@
+import 'dart:async';
+
+import 'package:blackpearl_mobile/connection/remote_link.dart';
+import 'package:blackpearl_mobile/debug/preview.dart';
+import 'package:blackpearl_mobile/playback/phone_playback.dart';
+import 'package:blackpearl_mobile/playback/picture_in_picture.dart';
+import 'package:blackpearl_mobile/protocol/library.dart';
+import 'package:blackpearl_mobile/ui/player_host.dart';
+import 'package:blackpearl_mobile/ui/player_screen.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:media_kit/media_kit.dart';
+
+void main() {
+  const phone = Size(400, 800);
+  const bars = EdgeInsets.only(top: 24, bottom: 16);
+
+  group('the small window', () {
+    test('sits in the bottom right corner, above the tab bar, under half the phone wide', () {
+      final rect = miniWindowRect(phone, bars, 16 / 9, Alignment.bottomRight);
+      expect(rect.width, closeTo(400 * 0.46, 0.01));
+      expect(rect.height, closeTo(rect.width * 9 / 16, 0.01));
+      expect(rect.right, 400 - 12);
+      // Clear of the navigation bar and the tab bar over it.
+      expect(rect.bottom, lessThanOrEqualTo(800 - 16 - 72));
+    });
+
+    test('keeps above the bar that shows what the PC plays', () {
+      final plain = miniWindowRect(phone, bars, 16 / 9, Alignment.bottomLeft);
+      final above = miniWindowRect(phone, bars, 16 / 9, Alignment.bottomLeft, pcBar: true);
+      expect(above.bottom, plain.bottom - 58);
+      expect(above.left, 12);
+    });
+
+    test('keeps to the corner it was moved to, clear of the status bar at the top', () {
+      final rect = miniWindowRect(phone, bars, 16 / 9, Alignment.topLeft);
+      expect(rect.left, 12);
+      expect(rect.top, greaterThan(24));
+    });
+
+    test('a tall video is as high as a wide one is wide, but narrow', () {
+      final tall = miniWindowRect(phone, bars, 9 / 16, Alignment.bottomRight);
+      expect(tall.height, greaterThan(tall.width));
+      expect(tall.width / tall.height, closeTo(9 / 16, 0.01));
+    });
+
+    test('is no larger than 260 dp wide on a tablet', () {
+      expect(miniWindowRect(const Size(1200, 1900), bars, 16 / 9, Alignment.bottomRight).width, 260);
+    });
+
+    test('let go, goes to the corner nearest where it was thrown', () {
+      final middle = Rect.fromCenter(center: const Offset(200, 400), width: 180, height: 100);
+      expect(miniCorner(middle.shift(const Offset(-50, 200)), phone, Offset.zero), Alignment.bottomLeft);
+      expect(miniCorner(middle.shift(const Offset(50, -200)), phone, Offset.zero), Alignment.topRight);
+      // Thrown up from the bottom left, it goes to the top.
+      expect(miniCorner(middle.shift(const Offset(-50, 100)), phone, const Offset(0, -3000)), Alignment.topLeft);
+    });
+
+    test('thrown off a side, or mostly past one, closes the video; otherwise it stays', () {
+      final rect = Rect.fromLTWH(200, 600, 180, 100);
+      expect(miniThrownAway(rect, phone, Offset.zero), isNull);
+      expect(miniThrownAway(rect.shift(const Offset(100, 0)), phone, Offset.zero), isTrue);
+      expect(miniThrownAway(rect.shift(const Offset(-280, 0)), phone, Offset.zero), isFalse);
+      expect(miniThrownAway(rect, phone, const Offset(2400, 200)), isTrue);
+      expect(miniThrownAway(rect, phone, const Offset(-2400, 0)), isFalse);
+      // A fast throw mostly up or down moves it to another corner instead.
+      expect(miniThrownAway(rect, phone, const Offset(1800, -2600)), isNull);
+    });
+  });
+
+  group('swipes on the picture', () {
+    test('a swipe is down or up by how far or how fast it went', () {
+      expect(swipeOf(80, 0), Swipe.down);
+      expect(swipeOf(10, 900), Swipe.down);
+      expect(swipeOf(-80, 0), Swipe.up);
+      expect(swipeOf(-10, -900), Swipe.up);
+      expect(swipeOf(20, 100), Swipe.none);
+      // Dragged down, then flicked back up: neither.
+      expect(swipeOf(80, -900), Swipe.none);
+    });
+
+    test('down shrinks the player, except a wide video full screen in a player that turns with the phone, which goes back upright', () {
+      expect(swipeDownMinimizes(fullScreenOfUpright: false), isTrue);
+      expect(swipeDownMinimizes(fullScreenOfUpright: true), isFalse);
+    });
+  });
+
+  testWidgets('the small window keeps out of the way of a sheet or a dialog on top', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    final routes = PlayerRouteObserver();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navigator,
+        navigatorObservers: [routes],
+        builder: (context, child) => PlayerHost(navigator: navigator, observer: routes, child: child!),
+        home: Builder(
+          builder: (context) {
+            expect(PlayerHost.maybeOf(context), isNotNull);
+            return const Scaffold(body: Text('Library'));
+          },
+        ),
+      ),
+    );
+    expect(find.text('Library'), findsOneWidget);
+    expect(routes.popupOnTop.value, isFalse);
+
+    unawaited(showModalBottomSheet<void>(context: navigator.currentContext!, builder: (_) => const Text('Sheet')));
+    await tester.pumpAndSettle();
+    expect(routes.popupOnTop.value, isTrue);
+
+    navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(routes.popupOnTop.value, isFalse);
+
+    unawaited(navigator.currentState!.push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('Show')))));
+    await tester.pumpAndSettle();
+    expect(routes.popupOnTop.value, isFalse);
+  });
+
+  group("the phone's video, from the player to the small window and closed", () {
+    setUp(() => debugNoPicture = true);
+    tearDown(() {
+      debugNoPicture = false;
+      final pip = PictureInPicture.instance;
+      pip.onToggle = pip.onDismissed = pip.onShown = pip.onReady = null;
+      pip.active.value = false;
+    });
+
+    late FakeRemoteLink pc;
+    late PhonePlayback playback;
+    late PlayerHostState host;
+
+    Future<void> pumpApp(WidgetTester tester) async {
+      pc = FakeRemoteLink(pcName: 'Study', status: const LinkStatus(LinkPhase.connected))..offered = const {'watch'};
+      playback = PhonePlayback(link: pc, createPlayer: () => throw StateError('no player'));
+      final navigator = GlobalKey<NavigatorState>();
+      final routes = PlayerRouteObserver();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navigator,
+          navigatorObservers: [routes],
+          builder: (context, child) => PlayerHost(navigator: navigator, observer: routes, child: child!),
+          home: const Scaffold(body: Text('Library')),
+        ),
+      );
+      host = tester.state<PlayerHostState>(find.byType(PlayerHost));
+    }
+
+    // The player and the window show spinners while there is no picture, which never settle: frames enough for the
+    // player's way in and out (under 300 ms) and what follows.
+    Future<void> settle(WidgetTester tester) async {
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+    }
+
+    // Starts [id] on the phone, as Watch here does; [before] runs as it starts.
+    Future<void> watch(WidgetTester tester, String id, _Player player, {void Function()? before, VoidCallback? onClosed}) async {
+      unawaited(
+        host.open(
+          playback: playback,
+          pcName: 'Study',
+          onClosed: onClosed,
+          start: (playback) async {
+            before?.call();
+            playback.debugShow(player, StreamInfo(id: id, title: 'Title $id', hls: false, quality: 'original', qualities: const ['original']));
+          },
+        ),
+      );
+      await settle(tester);
+    }
+
+    final player = find.text('Getting the video from the PC');
+    final window = find.byType(MiniPlayer);
+    Iterable<String> told() => pc.told.map((t) => t.$1);
+
+    testWidgets('Back shrinks the player into the small window, which plays on; ✕ stops it and the PC hears it', (tester) async {
+      await pumpApp(tester);
+      final video = _Player();
+      var closed = 0;
+      await watch(tester, 'a', video, onClosed: () => closed++);
+      expect(player, findsOneWidget);
+
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      expect(player, findsNothing);
+      expect(window, findsOneWidget);
+      expect(host.minimized, isTrue);
+      expect(video.playing, isTrue);
+      expect(told(), isNot(contains('stream-stop')));
+      // The window's own handler, which the player screen going away left in place.
+      expect(PictureInPicture.instance.onShown, isNotNull);
+
+      await tester.tap(find.bySemanticsLabel('Close the video'));
+      await settle(tester);
+      expect(window, findsNothing);
+      expect(told(), contains('stream-stop'));
+      expect(closed, 1);
+      expect(host.playback, isNull);
+      playback.dispose();
+    });
+
+    testWidgets('a tap opens the player again over the window', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      // Beside Play/Pause, in the middle.
+      await tester.tapAt(tester.getTopLeft(window) + const Offset(16, 50));
+      await settle(tester);
+      expect(player, findsOneWidget);
+      expect(window, findsNothing);
+      unawaited(host.close());
+      await settle(tester);
+      expect(told(), contains('stream-stop'));
+      playback.dispose();
+    });
+
+    testWidgets('another video started while one plays in the window stops that one first', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      bool? stoppedFirst;
+      await watch(tester, 'b', _Player(), before: () => stoppedFirst = told().contains('stream-stop'));
+      await settle(tester);
+      expect(stoppedFirst, isTrue);
+      expect(playback.stream?.id, 'b');
+      expect(player, findsOneWidget);
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
+    testWidgets('a video let go with its link only takes the window away', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      host.drop(playback);
+      await settle(tester);
+      expect(window, findsNothing);
+      expect(told(), isNot(contains('stream-stop')));
+      expect(host.playback, isNull);
+      playback.dispose();
+    });
+
+    testWidgets('picture in picture closed from the window stays closed; one expanded back to the app opens the player', (tester) async {
+      await pumpApp(tester);
+      final video = _Player();
+      await watch(tester, 'a', video);
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final pip = PictureInPicture.instance;
+
+      // Home: the window moves to picture in picture; then its ✕. Android says the window is gone, then that it was
+      // closed, with the app out of sight.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      pip.active.value = true;
+      await tester.pump();
+      pip.active.value = false;
+      await tester.pump();
+      pip.onDismissed?.call();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await settle(tester);
+      expect(video.playing, isFalse);
+      // Opened again later: the window, paused, and no player.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settle(tester);
+      expect(player, findsNothing);
+      expect(window, findsOneWidget);
+
+      // Picture in picture again, expanded back to the app this time.
+      unawaited(video.play());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      pip.active.value = true;
+      await tester.pump();
+      pip.active.value = false;
+      await tester.pump();
+      expect(player, findsNothing, reason: 'not until the app shows');
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settle(tester);
+      expect(player, findsOneWidget);
+      expect(video.playing, isTrue);
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+  });
+}
+
+/// A player that plays nothing: the host and the player screen see it playing or paused.
+class _Player extends Fake implements Player {
+  bool playing = true;
+
+  @override
+  PlayerState get state => PlayerState(playing: playing, duration: const Duration(minutes: 20));
+
+  @override
+  late final PlayerStream stream = PlayerStream(
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+  );
+
+  @override
+  PlatformPlayer? get platform => null;
+
+  @override
+  Future<void> play() async => playing = true;
+
+  @override
+  Future<void> pause() async => playing = false;
+
+  @override
+  Future<void> playOrPause() async => playing = !playing;
+
+  @override
+  Future<void> setRate(double rate) async {}
+
+  @override
+  Future<void> dispose() async {}
+}

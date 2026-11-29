@@ -13,6 +13,7 @@ import '../protocol/remote_state.dart';
 import '../storage/app_settings.dart';
 import 'library_screen.dart' show ContinueCard, LibraryListing;
 import 'pebbles.dart';
+import 'player_host.dart';
 import 'queue_widgets.dart';
 import 'remote_tracks.dart';
 import 'status_copy.dart';
@@ -210,6 +211,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
     final stopped = _stopped;
     if (stopped == null || _resuming) return;
     setState(() => _resuming = true);
+    // The PC plays it now: the phone's own video, in its small window, stops.
+    await PlayerHost.maybeOf(context)?.close();
     String? error;
     try {
       await link.ask('play', {
@@ -679,8 +682,11 @@ class _RemoteScreenState extends State<RemoteScreen> {
                   sound: _sound!,
                   elsewhere: state.phoneSound == true,
                   enabled: _connected,
-                  onToggle: () {
+                  onToggle: () async {
                     final here = _sound!.on;
+                    // The PC's sound on the phone, while the phone plays a video of its own: that video stops first.
+                    if (!here) await PlayerHost.maybeOf(context)?.close();
+                    if (!mounted) return;
                     unawaited(_sound!.toggle());
                     _flash(here ? 'Sound on the PC' : 'Sound on this phone');
                   },

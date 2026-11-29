@@ -191,7 +191,7 @@ class _PlayerOptionsPanelState extends State<PlayerOptionsPanel> {
             child: KeyedSubtree(
               key: ValueKey(tab),
               child: switch (tab) {
-                PlayerOptionsTab.upNext => _UpNextPage(playback: playback),
+                PlayerOptionsTab.upNext => UpNextList(playback: playback),
                 PlayerOptionsTab.audio => _audioPage(),
                 PlayerOptionsTab.subtitles => _subtitlePage(tracks, stream),
                 PlayerOptionsTab.quality => _qualityPage(stream!),
@@ -425,16 +425,18 @@ class OptionNote extends StatelessWidget {
 }
 
 /// What plays after this video: the show's episodes, or one of the PC's queues. Choosing a list makes Previous, Next and
-/// up next follow it, as the PC's queue menu does; choosing a video plays it.
-class _UpNextPage extends StatefulWidget {
-  const _UpNextPage({required this.playback});
+/// up next follow it, as the PC's queue menu does; choosing a video plays it. In the options sheet, or under the video
+/// in the player's upright layout ([inSheet] false), where choosing a video leaves the list in place.
+class UpNextList extends StatefulWidget {
+  const UpNextList({super.key, required this.playback, this.inSheet = true});
   final PhonePlayback playback;
+  final bool inSheet;
 
   @override
-  State<_UpNextPage> createState() => _UpNextPageState();
+  State<UpNextList> createState() => _UpNextListState();
 }
 
-class _UpNextPageState extends State<_UpNextPage> {
+class _UpNextListState extends State<UpNextList> {
   List<QueueSummary>? _queues;
   late String? _selected = widget.playback.followed?.id;
   LibraryListing? _listing;
@@ -568,7 +570,7 @@ class _UpNextPageState extends State<_UpNextPage> {
                       onTap: current
                           ? null
                           : () {
-                              Navigator.of(context).maybePop();
+                              if (widget.inSheet) Navigator.of(context).maybePop();
                               unawaited(playback.playListed(entry, _queue?.at(entry.index)));
                             },
                     );

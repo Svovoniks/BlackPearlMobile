@@ -64,14 +64,26 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   the player hangs up on it. Each video opens in its own shape, sideways for a wide
   one and upright for a tall one (from the size its file gives, turned and stretched as the file says), and keeps it
   however the phone is held; Settings › Turn the player with the phone makes the player turn with the phone instead.
+  Then a wide video held upright plays at the top of the screen, with its title, the controls and Up next under it,
+  as in YouTube's app. Turned sideways, or swiped up (or its full-screen button), it fills the screen; a swipe down
+  there takes it back upright. Either way it keeps that shape until the phone is turned to match.
+  On the picture, as in YouTube's player: a swipe down shrinks the player into the small window (below). A swipe up
+  in full screen opens Up next. A pinch zooms the picture to fill the screen and back, and holding a finger on it plays
+  at twice the speed until it lifts.
+- **The small window.** A swipe down on the player, its ⌄ button or Back shrinks it into a small window in a corner of
+  the app, and the video plays on while the Library, Search and the rest are used. A tap opens the player again,
+  Play/Pause and ✕ are on the window, and a drag moves it to another corner. Thrown off a side, it closes the video,
+  as ✕ does. It steps aside while a sheet or a dialog is open. Another video started on the phone, a title played on
+  the PC, or another PC chosen, stops it first.
 - **Queues.** The PC's saved queues (its Queues page) are in the Library's Queues section: each opens its videos in order, with Play
   on the phone or on the PC from where it continues. A video played from a queue steps through the queue: Previous,
   Next, the up-next card and Loop all follow it, on the phone and on the PC. The player's Up next page lists the show's
   episodes or a queue and switches between them, as the PC's queue menu does, and the Remote tab's Up next lists what
   the PC plays through, to start another video of it there. While the phone waits for an answer from the PC, the player
   holds back its next reads for a few seconds, so the answer isn't queued behind more video.
-- **Picture in picture (Android).** While a video plays, leaving the app (Home, or switching apps) moves it to a small
-  window with Play/Pause; the player's picture-in-picture button does it at once. A video left without picture in
+- **Picture in picture (Android).** While a video plays, in the player or in the app's small window, leaving the app
+  (Home, or switching apps) moves it to a small window with Play/Pause; the player's picture-in-picture button does it
+  at once. Back from there, the player opens. A video left without picture in
   picture (paused, or on a phone that doesn't allow it) waits, and carries on when the app is back. Back from the small
   window, the video has the shape it had; a player that turns with the phone keeps it until the phone is turned to
   match.

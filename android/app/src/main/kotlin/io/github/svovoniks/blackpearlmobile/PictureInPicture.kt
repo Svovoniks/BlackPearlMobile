@@ -83,6 +83,12 @@ class PictureInPicture(private val activity: Activity, messenger: BinaryMessenge
                     apply()
                     result.success(null)
                 }
+                // The player goes full screen, or back to its upright layout, while it turns with the phone: that shape
+                // stays until the phone is held that way, as the small window's does.
+                "hold" -> {
+                    hold(call.argument<Boolean>("landscape") ?: true)
+                    result.success(null)
+                }
                 // The player closed, or asks for a shape of its own: the held shape ends.
                 "release" -> {
                     release()
@@ -233,6 +239,21 @@ class PictureInPicture(private val activity: Activity, messenger: BinaryMessenge
     // The shape the device has when turned a quarter from its natural shape, or not.
     private fun shapeOf(quarterTurned: Boolean): Int =
         if (naturalPortrait != quarterTurned) Configuration.ORIENTATION_PORTRAIT else Configuration.ORIENTATION_LANDSCAPE
+
+    /**
+     * The player asks for [landscape] or portrait while it otherwise turns with the phone, as a swipe up to full screen
+     * does: the activity keeps that shape until the phone is held that way, then follows the phone again (expanded()).
+     */
+    fun hold(landscape: Boolean) {
+        sawFullScreen()
+        stopFollowing()
+        val requested = if (landscape) ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+        fullShape = if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        holding = true
+        held = requested
+        activity.requestedOrientation = requested
+        expanded()
+    }
 
     /** Turning the phone works as before again: the small window was closed, or the phone was turned to match. */
     fun release() {
