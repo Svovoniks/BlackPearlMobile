@@ -231,6 +231,24 @@ void main() {
       expect(await proxy.prefetch(uri, 0), isFalse, reason: 'a closed address reads nothing');
     });
 
+    test('a stream the PC said it no longer has is answered here, without asking the PC again', () async {
+      final pc = FakePc({});
+      final lost = <StreamInfo>[];
+      final proxy = MediaProxy(reader: () => pc.reader, onLost: lost.add);
+      addTearDown(proxy.dispose);
+      const stream = StreamInfo(id: 'v', title: 'V', hls: true, streamId: 's1', segments: 4, segmentMs: 4000, durationMs: 16000);
+      final uri = await proxy.open(stream);
+      expect((await get(uri.resolve('p/2.ts'))).$1, 502);
+      expect(lost, [stream]);
+      int reads() => pc.sent.where((m) => m['type'] == 'read').length;
+      final before = reads();
+      for (var i = 0; i < 5; i++) {
+        expect((await get(uri.resolve('p/3.ts'))).$1, 502);
+      }
+      expect(reads(), before);
+      expect((await get(uri)).$1, 200, reason: 'the playlist is still here');
+    });
+
     test('without a link a piece is not waited for: the player reads it itself', () async {
       final proxy = MediaProxy(reader: () => null);
       addTearDown(proxy.dispose);

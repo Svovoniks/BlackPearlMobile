@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:blackpearl_mobile/connection/remote_link.dart';
 import 'package:blackpearl_mobile/debug/preview.dart';
-import 'package:blackpearl_mobile/playback/media_proxy.dart';
 import 'package:blackpearl_mobile/playback/phone_playback.dart';
 import 'package:blackpearl_mobile/protocol/library.dart';
 import 'package:fake_async/fake_async.dart';
@@ -749,7 +748,8 @@ void main() {
       final pc = link();
       final media = FakePc({for (final index in pieces) 'stream/720p/$index': pattern(5000 + index)}, busyFirst: converting);
       final player = _FakePlayer()..durationMs = 600000;
-      final playback = PhonePlayback(link: pc, createPlayer: () => player, proxy: MediaProxy(reader: () => media.reader));
+      pc.mediaReader = media.reader;
+      final playback = PhonePlayback(link: pc, createPlayer: () => player);
       addTearDown(playback.dispose);
       pc.answer = (type, fields) async => converted('480p');
       await playback.watch('film', quality: '480p');
@@ -785,6 +785,25 @@ void main() {
       expect(player.opened.last.start, const Duration(milliseconds: 68000));
       expect(player.openedPlaying.last, isTrue);
       expect(playback.pending.value, isNull);
+      expect(playback.stream?.quality, '720p');
+    });
+
+    test("the old stream's reads failing while it plays on start no recovery: the PC let it go for the new one", () async {
+      final (playback, player, _, answer) = await playing([0, 1, 17, 18]);
+      final pc = playback.link as FakeRemoteLink;
+      final switching = playback.changeQuality('720p');
+      await pumpEventQueue();
+      answer.complete(converted('720p'));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final asked = pc.asked.length;
+      // The old conversion's next piece is gone on the PC.
+      playback.proxy.onLost!(playback.stream!);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(pc.asked, hasLength(asked), reason: 'no watch asked again at the old quality');
+      player.positionMs = 67650;
+      player.positions.add(const Duration(milliseconds: 67650));
+      await switching;
+      expect(player.opened.last.start, const Duration(milliseconds: 68000));
       expect(playback.stream?.quality, '720p');
     });
 

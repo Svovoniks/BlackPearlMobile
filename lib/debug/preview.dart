@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
 import '../app_model.dart';
+import '../connection/media_channel.dart';
 import '../connection/remote_connection.dart';
 import '../connection/remote_link.dart';
 import '../connection/transport.dart';
@@ -96,6 +97,12 @@ class FakeRemoteLink extends RemoteLink {
 
   /// Answers requests (`browse`, `watch`, `play`); unanswered ones fail as if the PC were offline.
   Future<Map<String, dynamic>> Function(String type, Map<String, dynamic> fields)? answer;
+
+  /// The media channel's reader, for tests that read through the player's proxy; none by default.
+  MediaReader? mediaReader;
+
+  @override
+  MediaReader? get media => mediaReader;
   final List<(String, Map<String, dynamic>)> asked = [];
   final List<(String, Map<String, dynamic>)> told = [];
 

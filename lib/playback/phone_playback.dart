@@ -496,13 +496,25 @@ class PhonePlayback extends ChangeNotifier {
     if (native is! NativePlayer) return;
     final params = player.state.videoParams;
     final width = params.w ?? player.state.width ?? 0, height = params.h ?? player.state.height ?? 0;
-    if (width <= 0 || height <= 0) return;
+    // libmpv gives the picture unturned; a video its file says to turn has no picture held.
+    if (width <= 0 || height <= 0 || (params.rotate ?? 0) % 180 != 0) return;
     try {
       final bytes = await native.screenshot(format: null, synchronized: false).timeout(const Duration(seconds: 1));
       if (bytes == null || bytes.length < width * height * 4 || bytes.length % height != 0) return;
       final completer = Completer<ui.Image>();
-      ui.decodeImageFromPixels(bytes, width, height, ui.PixelFormat.bgra8888, completer.complete, rowBytes: bytes.length ~/ height);
-      final image = await completer.future.timeout(const Duration(milliseconds: 400));
+      var late = false;
+      ui.decodeImageFromPixels(bytes, width, height, ui.PixelFormat.bgra8888, (image) {
+        // Made after the opening went on without it: nothing shows it.
+        if (late) {
+          image.dispose();
+        } else {
+          completer.complete(image);
+        }
+      }, rowBytes: bytes.length ~/ height);
+      final image = await completer.future.timeout(const Duration(milliseconds: 400), onTimeout: () {
+        late = true;
+        throw TimeoutException('picture');
+      });
       _dropHeldPicture();
       final shownWidth = (params.dw ?? width).toDouble(), shownHeight = (params.dh ?? height).toDouble();
       heldPicture.value = HeldPicture(image, shownWidth / shownHeight);
