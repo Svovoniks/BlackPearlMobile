@@ -62,6 +62,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   VideoController? _controller;
   Player? _player;
+  // While the picture held over another stream that opens is new, the spinner stays away: the new stream usually shows
+  // its own picture before it would mean anything.
+  bool _heldQuietly = false;
+  Timer? _heldTimer;
+
+  void _heldChanged() {
+    _heldTimer?.cancel();
+    _heldQuietly = playback.heldPicture.value != null;
+    if (_heldQuietly) {
+      _heldTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (!mounted) return;
+        setState(() => _heldQuietly = false);
+      });
+    }
+    if (mounted) setState(() {});
+  }
   String? _noteShown;
   bool _handing = false;
   final List<StreamSubscription<Object?>> _playerSubscriptions = [];
@@ -78,6 +94,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     playback.notice.addListener(_notice);
     playback.convertOffer.addListener(_convertOffered);
     playback.pending.addListener(_rebuild);
+    playback.heldPicture.addListener(_heldChanged);
     playback.upNext.addListener(_upNextChanged);
     widget.settings?.addListener(_syncShape);
     WidgetsBinding.instance.addObserver(this);
@@ -118,6 +135,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     playback.notice.removeListener(_notice);
     playback.convertOffer.removeListener(_convertOffered);
     playback.pending.removeListener(_rebuild);
+    playback.heldPicture.removeListener(_heldChanged);
+    _heldTimer?.cancel();
     playback.upNext.removeListener(_upNextChanged);
     widget.settings?.removeListener(_syncShape);
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
@@ -793,6 +812,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         fit: StackFit.expand,
         children: [
           Video(key: _videoKey, controller: controller!, controls: NoVideoControls, fill: Colors.black),
+          if (playback.heldPicture.value case final held?)
+            IgnorePointer(
+              child: ColoredBox(
+                color: Colors.black,
+                child: Center(
+                  child: AspectRatio(aspectRatio: held.aspectRatio, child: RawImage(image: held.image, fit: BoxFit.fill)),
+                ),
+              ),
+            ),
           // Taps anywhere on the picture show or hide the controls; double taps on a side seek (see _tapUp).
           Positioned.fill(
             child: GestureDetector(
@@ -805,7 +833,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               child: StreamBuilder<bool>(
                 stream: player.stream.buffering,
                 initialData: player.state.buffering,
-                builder: (context, buffering) => buffering.data == true && pending == null
+                builder: (context, buffering) => buffering.data == true && pending == null && !_heldQuietly
                     ? const Center(
                         child: SizedBox(width: 36, height: 36, child: CircularProgressIndicator(color: Palette.accent, strokeWidth: 2.5)),
                       )

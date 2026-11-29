@@ -8,6 +8,8 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
 
+import 'fake_pc.dart';
+
 void main() {
   FakeRemoteLink link() => FakeRemoteLink(pcName: 'Study', status: const LinkStatus(LinkPhase.connected))..offered = const {'watch'};
 
@@ -731,6 +733,149 @@ void main() {
     await switching;
     expect(player.opened.last.start, const Duration(milliseconds: 70000));
     playback.dispose();
+  });
+
+  group('another quality of a video that plays', () {
+    Map<String, dynamic> converted(String quality) => {
+      'type': 'stream', 'id': 'film', 'kind': 'hls', 'streamId': quality, 'segments': 150, 'segmentMs': 4000, 'durationMs': 600000,
+      'quality': quality, 'qualities': ['original', '720p', '480p'],
+    };
+
+    // A video playing at 61 s of a 480p conversion, read through the proxy from a PC that has the 720p conversion's
+    // pieces in [pieces].
+    // [converting]: how many reads the PC answers that a piece is still being converted.
+    Future<(PhonePlayback, _FakePlayer, FakePc, Completer<Map<String, dynamic>>)> playing(List<int> pieces, {int converting = 0}) async {
+      final pc = link();
+      final media = FakePc({for (final index in pieces) 'stream/720p/$index': pattern(5000 + index)}, busyFirst: converting);
+      final player = _FakePlayer()..durationMs = 600000;
+      pc.mediaReader = media.reader;
+      final playback = PhonePlayback(link: pc, createPlayer: () => player);
+      addTearDown(playback.dispose);
+      pc.answer = (type, fields) async => converted('480p');
+      await playback.watch('film', quality: '480p');
+      player.positionMs = 61000;
+      player.positions.add(const Duration(milliseconds: 61000));
+      await pumpEventQueue();
+      final answer = Completer<Map<String, dynamic>>();
+      pc.answer = (type, fields) => answer.future;
+      return (playback, player, media, answer);
+    }
+
+    List<String> read(FakePc media) => [for (final m in media.sent) if (m['type'] == 'read') m['resource'] as String];
+
+    test('plays the old stream on until the new one has its pieces, then opens it at the start of a piece', () async {
+      final (playback, player, media, answer) = await playing([0, 1, 17, 18]);
+      final switching = playback.changeQuality('720p');
+      await pumpEventQueue();
+      answer.complete(converted('720p'));
+      // The new stream's first two pieces (libmpv reads them to learn what it holds) and the piece ahead of the old
+      // stream are read; nothing opens yet.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(read(media), containsAll(['stream/720p/0', 'stream/720p/1', 'stream/720p/17']));
+      expect(player.opened, hasLength(1), reason: 'the old stream plays on');
+      expect(playback.pending.value?.quality, '720p');
+      // The old stream gets near the piece's start (68 s); the new one opens right there.
+      player.positionMs = 67000;
+      player.positions.add(const Duration(milliseconds: 67000));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(player.opened, hasLength(1));
+      player.positionMs = 67650;
+      player.positions.add(const Duration(milliseconds: 67650));
+      await switching;
+      expect(player.opened.last.start, const Duration(milliseconds: 68000));
+      expect(player.openedPlaying.last, isTrue);
+      expect(playback.pending.value, isNull);
+      expect(playback.stream?.quality, '720p');
+    });
+
+    test("the old stream's reads failing while it plays on start no recovery: the PC let it go for the new one", () async {
+      final (playback, player, _, answer) = await playing([0, 1, 17, 18]);
+      final pc = playback.link as FakeRemoteLink;
+      final switching = playback.changeQuality('720p');
+      await pumpEventQueue();
+      answer.complete(converted('720p'));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final asked = pc.asked.length;
+      // The old conversion's next piece is gone on the PC.
+      playback.proxy.onLost!(playback.stream!);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(pc.asked, hasLength(asked), reason: 'no watch asked again at the old quality');
+      player.positionMs = 67650;
+      player.positions.add(const Duration(milliseconds: 67650));
+      await switching;
+      expect(player.opened.last.start, const Duration(milliseconds: 68000));
+      expect(playback.stream?.quality, '720p');
+    });
+
+    test('a piece the old stream got to first is passed for the next one', () async {
+      final (playback, player, media, answer) = await playing([0, 1, 17, 18, 19]);
+      final switching = playback.changeQuality('720p');
+      await pumpEventQueue();
+      // The old stream is past 68 s by the time the answer comes.
+      player.positionMs = 67900;
+      player.positions.add(const Duration(milliseconds: 67900));
+      answer.complete(converted('720p'));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(player.opened, hasLength(1));
+      player.positionMs = 71700;
+      player.positions.add(const Duration(milliseconds: 71700));
+      await switching;
+      expect(player.opened.last.start, const Duration(milliseconds: 72000));
+    });
+
+    test('a seek back while the old stream plays on aims at a piece ahead of where it is now', () async {
+      final (playback, player, media, answer) = await playing([0, 1, 9, 10, 17, 18]);
+      final switching = playback.changeQuality('720p');
+      await pumpEventQueue();
+      answer.complete(converted('720p'));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      player.positionMs = 30000;
+      player.positions.add(const Duration(milliseconds: 30000));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(player.opened, hasLength(1));
+      expect(read(media), contains('stream/720p/9'));
+      player.positionMs = 35650;
+      player.positions.add(const Duration(milliseconds: 35650));
+      await switching;
+      expect(player.opened.last.start, const Duration(milliseconds: 36000));
+    });
+
+    test("paused meanwhile, or pieces the PC can't give, it opens where the old stream is, as before", () async {
+      final (playback, player, _, answer) = await playing([0, 1, 17, 18], converting: 1000);
+      final switching = playback.changeQuality('720p');
+      await pumpEventQueue();
+      answer.complete(converted('720p'));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(player.opened, hasLength(1), reason: 'still reading');
+      player.positionMs = 62000;
+      await player.pause();
+      await switching;
+      expect(player.opened.last.start, const Duration(milliseconds: 62000));
+      expect(player.openedPlaying.last, isFalse, reason: 'paused by hand, it stays paused');
+
+      final (gone, goneplayer, _, goneAnswer) = await playing([0]);
+      final missing = gone.changeQuality('720p');
+      await pumpEventQueue();
+      goneAnswer.complete(converted('720p'));
+      await missing;
+      expect(goneplayer.opened.last.start, const Duration(milliseconds: 61000), reason: 'piece 1 is gone: no waiting');
+    });
+
+    test('another quality asked for while the old stream plays on replaces the one on its way', () async {
+      final (playback, player, media, answer) = await playing([0, 1, 17, 18]);
+      final first = playback.changeQuality('720p');
+      await pumpEventQueue();
+      answer.complete(converted('720p'));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final pc = playback.link as FakeRemoteLink;
+      pc.answer = (type, fields) async => {...converted('480p'), 'streamId': 'other'};
+      final second = playback.changeQuality('480p');
+      await first;
+      await second;
+      expect(player.opened.map((m) => m.uri).toSet(), hasLength(2), reason: 'the first quality never opened');
+      expect(playback.stream?.streamId, 'other');
+      expect(media.sent, isNotEmpty);
+    });
   });
 
   test('Continue on PC: the stream the PC ends before it answers asks for nothing again', () async {

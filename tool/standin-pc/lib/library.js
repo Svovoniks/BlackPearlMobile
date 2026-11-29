@@ -379,7 +379,7 @@ export class Library {
    * Answers a `watch` with a `stream` for the file itself, or with the `--conversion` when it asks for one; throws a
    * LibraryError with code `gone`.
    */
-  watch(request) {
+  watch(request, convert = null) {
     const item = this.playable(request.id);
     if (!item) throw new LibraryError('gone', 'That video isn\'t in the library any more.');
     const playback = this.playbackOf(item.id);
@@ -400,16 +400,35 @@ export class Library {
       length: this.video.size,
       extension: this.video.extension,
       quality: 'original',
-      qualities: this.conversion ? ['original', '480p'] : ['original'],
-      note: wantedConversion ? 'This stand-in PC has no converter, so it sent the file itself.' : null,
+      qualities: convert ? this.liveQualities : this.conversion ? ['original', '480p'] : ['original'],
+      note: wantedConversion && !convert ? 'This stand-in PC has no converter, so it sent the file itself.' : null,
       previous: context.previous ? this.step(...context.previous) : null,
       next: context.next ? this.step(...context.next) : null,
       first: !context.next && context.first && (item.type === 'episode' || context.queue) ? this.step(...context.first) : null,
       tracks: { audio: ['ja', 'en'], subtitles: ['en'], rules: [{ audio: 'en', languages: ['off'] }] },
     };
     if (context.queue) stream.queue = context.queue;
+    if (wantedConversion && convert) return this.convertedLive(stream, quality, convert);
     if (wantedConversion && this.conversion) return this.converted(stream, request);
     return stream;
+  }
+
+  /** The qualities a `--convert` stand-in offers: those no taller than the video, as BlackPearl lists them. */
+  get liveQualities() {
+    const height = this.sourceHeight ?? 1080;
+    return ['original', ...['1080p', '720p', '480p'].filter((q) => Number.parseInt(q, 10) - 8 <= Math.max(height, 480))];
+  }
+
+  /** A conversion made while the phone watches (`--convert`): 4-second pieces converted from the one asked for. */
+  convertedLive(stream, quality, convert) {
+    const qualities = this.liveQualities;
+    const chosen = quality === 'auto' ? '720p' : qualities.includes(quality) ? quality : qualities[qualities.length - 1];
+    const converter = convert(chosen);
+    const converted = { ...stream, kind: 'hls', streamId: converter.id, segments: converter.segments, segmentMs: 4000, durationMs: converter.durationMs, quality: chosen, qualities, note: null };
+    delete converted.resource;
+    delete converted.length;
+    delete converted.extension;
+    return { ...converted, audioTracks: [{ index: 0, language: 'jpn', title: null, codec: 'aac', layout: 'stereo' }], audioTrack: 0, subtitleTracks: [], subtitleTrack: null };
   }
 
   /** The `--conversion` as a one-piece conversion, with its subtitles: the one asked for (-1: none), else the first. */
