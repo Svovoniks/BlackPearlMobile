@@ -87,6 +87,16 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   picture (paused, or on a phone that doesn't allow it) waits, and carries on when the app is back. Back from the small
   window, the video has the shape it had; a player that turns with the phone keeps it until the phone is turned to
   match.
+- **Other sound on the phone (Android).** libmpv hears nothing of what Android tells players, so `PhoneAudio.kt` and
+  `lib/playback/phone_audio.dart` do. A video playing on the phone, or the PC's sound, takes the phone's sound from
+  other apps (audio focus), which pauses their music, and holds it until the player closes. A call, an alarm or a
+  navigation prompt pauses it, and it plays on when that ends (if the app went to the background meanwhile, when the app
+  is back). Music or a video started in another app pauses it until it is played again. A notification only turns it
+  down for a moment (Android 8 and later do that themselves). Unplugging the headphones, or Bluetooth going, pauses it
+  rather than carrying on through the speaker. For the PC's sound, pausing pauses the PC, unless the phone can't
+  control it. While a video plays on the phone and the app shows it, a media session of its own (no notification)
+  takes headset and Bluetooth buttons, a watch's or a car's controls and the Assistant: Play/Pause (a headset's one
+  button, twice for Next), Next and Previous episode, ±10 s and seeking.
 - **Background connection (Android).** With Settings › Stay connected in the background on (the default), closing the
   app leaves a foreground service running that keeps the link to the PC. Its notification says how the connection is,
   with a Disconnect button that drops the link until the app is opened again, without changing the setting. While the

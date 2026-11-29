@@ -14,6 +14,7 @@ import '../protocol/library.dart';
 import 'hardware_decoding.dart';
 import 'media_proxy.dart';
 import 'mpv_reads.dart';
+import 'phone_audio.dart';
 import 'shuffle_order.dart';
 import 'track_languages.dart';
 
@@ -78,10 +79,10 @@ class UpNextOffer {
 /// Plays a PC's video on the phone (PHONE-REMOTE.md, "Watching on the phone"). The PC sends the video over the link;
 /// [MediaProxy] hands it to libmpv. How far the phone gets goes back to the PC as `progress`, so Continue watching
 /// and the watched marks are the same on both.
-class PhonePlayback extends ChangeNotifier {
+class PhonePlayback extends ChangeNotifier implements AudioUser {
   /// [shuffleOrder]: for tests, an order with a seeded random. [loadSubtitle]: for tests, in place of reading subtitles
   /// from the PC into libmpv.
-  PhonePlayback({required this.link, MediaProxy? proxy, Player Function()? createPlayer, this.awayQuality = 'auto', ShuffleOrder? shuffleOrder, SubtitleLoader? loadSubtitle})
+  PhonePlayback({required this.link, MediaProxy? proxy, Player Function()? createPlayer, this.awayQuality = 'auto', ShuffleOrder? shuffleOrder, SubtitleLoader? loadSubtitle, this.audio})
     : _createPlayer = createPlayer ?? _defaultPlayer,
       _loadSubtitleWith = loadSubtitle,
       // Tests' players are no libmpv to set options on.
@@ -92,6 +93,10 @@ class PhonePlayback extends ChangeNotifier {
   }
 
   final RemoteLink link;
+
+  /// Android's audio focus, headphones and media buttons (PhoneAudio.kt); null where there are none.
+  final PhoneAudio? audio;
+
   final SubtitleLoader? _loadSubtitleWith;
   final Future<void> Function(Player player) _beforeOpen;
   static Future<void> _nothingBeforeOpen(Player player) async {}
@@ -783,6 +788,7 @@ class PhonePlayback extends ChangeNotifier {
       if (position > Duration.zero && identical(player, _player) && !_switching) {
         _newPosition(position);
         _positionKnown = true;
+        _syncAudio(moved: true);
         if (_awaitingPicture) {
           _awaitingPicture = false;
           _openTrace?.opened();
@@ -836,6 +842,91 @@ class PhonePlayback extends ChangeNotifier {
     _subscriptions.add(player.stream.error.listen((message) {
       if (kDebugMode) debugPrint('player: $message');
     }));
+  }
+
+  // ---- Android's audio focus, headphones and media buttons ----
+
+  @override
+  void notifyListeners() {
+    _syncAudio();
+    super.notifyListeners();
+  }
+
+  // Tells [audio] whether the video plays, and what its media session shows: nothing while the app is in the
+  // background without a picture-in-picture window, where the video waits. [moved]: only the position changed, which
+  // happens several times a second; whether there is a next episode is worked out again only on other changes.
+  bool _sessionHasNext = false;
+  void _syncAudio({bool moved = false}) {
+    final audio = this.audio;
+    if (audio == null) return;
+    final player = _player, stream = _stream;
+    if (player == null && stream == null) {
+      audio.done(this);
+      return;
+    }
+    final playing = player?.state.playing ?? false;
+    audio.playing(this, playing);
+    if (stream == null || player == null || _inBackground) {
+      audio.showVideo(this, null);
+      return;
+    }
+    final duration = player.state.duration.inMilliseconds;
+    if (!moved) _sessionHasNext = nextEpisode != null;
+    audio.showVideo(
+      this,
+      SessionVideo(
+        title: stream.title,
+        detail: stream.detail ?? '',
+        playing: playing,
+        positionMs: _positionOf(player),
+        durationMs: duration > 0 ? duration : stream.durationMs,
+        hasNext: _sessionHasNext,
+      ),
+    );
+  }
+
+  // While the next episode opens, the last one's picture stays, but it doesn't play or seek any more (as in the player).
+  bool get _switchingEpisode => pending.value?.episode != null;
+
+  @override
+  void interrupt(Interruption why) {
+    final player = _player;
+    if (player != null && player.state.playing) unawaited(player.pause());
+  }
+
+  @override
+  void carryOn() {
+    final player = _player;
+    if (player == null || _switchingEpisode) return;
+    // The call ended while the app was away: the video waits for it to come back, as it would have.
+    if (_inBackground) {
+      _resumeOnReturn = true;
+      return;
+    }
+    unawaited(player.play());
+  }
+
+  @override
+  void button(String action, int? value) {
+    final player = _player;
+    if (player == null || _stream == null) return;
+    switch (action) {
+      case 'next':
+        unawaited(next());
+      case 'previous':
+        unawaited(previous());
+      case _ when _switchingEpisode:
+        return;
+      case 'play':
+        unawaited(player.play());
+      case 'pause':
+        unawaited(player.pause());
+      case 'seek-by' || 'seek-to' when value != null:
+        final duration = player.state.duration.inMilliseconds;
+        var target = action == 'seek-to' ? value : _positionOf(player) + value;
+        if (duration > 0 && target > duration) target = duration;
+        unawaited(player.seek(Duration(milliseconds: target < 0 ? 0 : target)));
+    }
   }
 
   // ---- Episodes, Loop and up next ----
@@ -1560,6 +1651,8 @@ class PhonePlayback extends ChangeNotifier {
     final player = _player;
     if (stream == null || player == null) return null;
     _endUpNext();
+    // The PC plays it now: a call that paused it doesn't start it here again when it ends.
+    audio?.stayPaused(this);
     await player.pause();
     // While stalled, where the video stopped: a stopped player may have gone back to 0:00.
     final position = _stalledAt ?? _positionOf(player);
@@ -1639,6 +1732,8 @@ class PhonePlayback extends ChangeNotifier {
     }
     _resumeOnReturn = player.state.playing || _phase == PhonePlaybackPhase.opening;
     if (player.state.playing) await player.pause();
+    // Headset buttons don't start a video no one sees; they go to whichever app plays next.
+    _syncAudio();
     await _report(final_: true);
   }
 
@@ -1652,6 +1747,7 @@ class PhonePlayback extends ChangeNotifier {
     final resume = _resumeOnReturn;
     _resumeOnReturn = false;
     final player = _player;
+    _syncAudio();
     if (resume && player != null) await player.play();
   }
 
@@ -1662,6 +1758,7 @@ class PhonePlayback extends ChangeNotifier {
     // A stall that waited in the background starts recovering now.
     if (_stalledAt != null) unawaited(_recover());
     _resumeOnReturn = false;
+    _syncAudio();
   }
 
   @visibleForTesting
@@ -1682,6 +1779,8 @@ class PhonePlayback extends ChangeNotifier {
   /// The small picture-in-picture window was closed: the video stops, and stays stopped when the app opens again.
   Future<void> pictureInPictureClosed() async {
     _resumeOnReturn = false;
+    // Nor after a call that paused it: closed, it stays stopped.
+    audio?.stayPaused(this);
     // Nor does the next episode start on its own: its countdown ran on while the app was away.
     _endUpNext();
     final player = _player;
@@ -1734,6 +1833,7 @@ class PhonePlayback extends ChangeNotifier {
 
   @override
   void dispose() {
+    audio?.done(this);
     _endRecovery();
     _opening++;
     _cancelOpenTrace();
