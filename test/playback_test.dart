@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
 
 import 'fake_pc.dart';
+import 'fake_audio.dart';
 
 void main() {
   FakeRemoteLink link() => FakeRemoteLink(pcName: 'Study', status: const LinkStatus(LinkPhase.connected))..offered = const {'watch'};
@@ -1096,6 +1097,99 @@ void main() {
       pc.answer = (type, fields) async => {...file()}..remove('convertible');
       await playback.changeQuality('480p');
       expect(playback.convertOffer.value, isNull);
+      playback.dispose();
+    });
+  });
+
+  group("Android's signals", () {
+    Map<String, dynamic> file() => {
+      'type': 'stream', 'id': 'film', 'title': 'Low Tide', 'kind': 'file', 'resource': 'file/film', 'length': 1000, 'durationMs': 600000,
+    };
+    Iterable<Object?> sessions(RecordingAudio audio) => audio.calls.where((c) => c.$1 == 'video').map((c) => c.$2);
+
+    test('a call pauses the video and its end plays it on; ended while the app is away, it waits for the app', () async {
+      final pc = link();
+      final player = _FakePlayer()..durationMs = 600000;
+      final audio = RecordingAudio();
+      final playback = PhonePlayback(link: pc, createPlayer: () => player, audio: audio);
+      pc.answer = (type, fields) async => file();
+      await playback.watch('film');
+      await pumpEventQueue();
+      expect(audio.user, same(playback));
+      expect(audio.requests, 1);
+      audio.focusChanged('loss-transient');
+      expect(player.playing, isFalse);
+      audio.focusChanged('gain');
+      expect(player.playing, isTrue);
+
+      audio.focusChanged('loss-transient');
+      await playback.background();
+      expect(playback.resumesOnReturn, isFalse);
+      audio.focusChanged('gain');
+      expect(player.playing, isFalse, reason: 'no one sees it');
+      expect(playback.resumesOnReturn, isTrue);
+      await playback.foreground();
+      expect(player.playing, isTrue);
+      await playback.stop();
+      expect(audio.methods.last, 'release');
+      playback.dispose();
+    });
+
+    test('a video stopped by closing its small window, or handed to the PC, during a call stays stopped after it', () async {
+      final pc = link();
+      final player = _FakePlayer()..durationMs = 600000;
+      final audio = RecordingAudio();
+      final playback = PhonePlayback(link: pc, createPlayer: () => player, audio: audio);
+      pc.answer = (type, fields) async => file();
+      await playback.watch('film');
+      await pumpEventQueue();
+      playback.pictureInPictureShown();
+      audio.focusChanged('loss-transient');
+      expect(player.playing, isFalse);
+      await playback.pictureInPictureClosed();
+      await playback.background();
+      audio.focusChanged('gain');
+      expect(playback.resumesOnReturn, isFalse);
+      await playback.foreground();
+      expect(player.playing, isFalse);
+
+      await player.play();
+      audio.playing(playback, true);
+      audio.focusChanged('loss-transient');
+      pc.answer = (type, fields) async => {'type': type};
+      await playback.continueOnPc();
+      audio.focusChanged('gain');
+      expect(player.playing, isFalse, reason: 'the PC plays it now');
+      playback.dispose();
+    });
+
+    test('its media session shows it, except while the app is away, and takes its buttons', () async {
+      final pc = link();
+      final player = _FakePlayer()..durationMs = 600000;
+      final audio = RecordingAudio();
+      final playback = PhonePlayback(link: pc, createPlayer: () => player, audio: audio);
+      pc.answer = (type, fields) async => file();
+      await playback.watch('film');
+      player.positionMs = 61000;
+      player.positions.add(const Duration(milliseconds: 61000));
+      await pumpEventQueue();
+      expect((sessions(audio).last as Map)['title'], 'Low Tide');
+
+      audio.buttonPressed('pause', null);
+      expect(player.playing, isFalse);
+      audio.buttonPressed('seek-by', -10000);
+      expect(player.positionMs, 51000);
+      audio.buttonPressed('seek-to', 700000);
+      expect(player.positionMs, 600000, reason: 'not past the end');
+      audio.buttonPressed('play', null);
+      expect(player.playing, isTrue);
+
+      await playback.background();
+      expect(sessions(audio).last, isNull);
+      audio.buttonPressed('play', null);
+      expect(player.playing, isFalse, reason: 'headset buttons start nothing no one sees');
+      await playback.foreground();
+      expect(sessions(audio).last, isNotNull);
       playback.dispose();
     });
   });

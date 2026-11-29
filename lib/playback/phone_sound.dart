@@ -10,6 +10,7 @@ import '../protocol/library.dart';
 import '../storage/app_settings.dart';
 import 'media_proxy.dart';
 import 'mpv_reads.dart';
+import 'phone_audio.dart';
 
 /// Where Sound on the phone is: off; asking the PC; on, with nothing to play yet (nothing plays on the PC, or the PC is
 /// getting the sound ready); opening or refilling the sound; playing in step with the PC; or paused with it.
@@ -95,13 +96,14 @@ class SoundClock {
 /// "Sound on the phone"). The PC goes quiet and sends the sound of what it plays; the phone plays it through
 /// [MediaProxy] as it plays videos, and keeps it in step with the PC's picture: it asks the PC where it is every
 /// second and nudges its own speed by a few percent, or seeks when far off.
-class PhoneSound extends ChangeNotifier {
+class PhoneSound extends ChangeNotifier implements AudioUser {
   PhoneSound({
     required this.link,
     required this.settings,
     MediaProxy? proxy,
     Player Function()? createPlayer,
     this.keepAwake,
+    this.audio,
     int Function()? now,
   }) : _createPlayer = createPlayer ?? _defaultPlayer,
        _now = now ?? _steady {
@@ -128,6 +130,9 @@ class PhoneSound extends ChangeNotifier {
 
   /// Keeps the phone's processor and Wi-Fi awake while the sound plays with the screen off (Android); null elsewhere.
   final void Function(bool hold)? keepAwake;
+
+  /// Android's audio focus and headphones (PhoneAudio.kt); null where there are none.
+  final PhoneAudio? audio;
 
   /// Debug builds only (`--sound-device=<mpv audio device>`): where the sound plays instead of the default output.
   static String? debugSoundDevice;
@@ -269,6 +274,7 @@ class PhoneSound extends ChangeNotifier {
       notice.value = message;
     }
     if (was) keepAwake?.call(false);
+    _pausedPc = false;
     await _closeStream();
     _setPhase(SoundPhase.off);
   }
@@ -562,11 +568,45 @@ class PhoneSound extends ChangeNotifier {
   bool _disposed = false;
   void _setPhase(SoundPhase phase) {
     _phase = phase;
+    if (phase == SoundPhase.off) {
+      audio?.done(this);
+    } else {
+      // Asked for while the PC plays, so other apps on the phone go quiet; held while it is paused.
+      audio?.playing(this, phase == SoundPhase.playing || phase == SoundPhase.loading);
+    }
     final shown = '$phase $statusText';
     if (shown == _shown || _disposed) return;
     _shown = shown;
     notifyListeners();
   }
+
+  // ---- Android: another app's sound, and the headphones coming out ----
+
+  // The PC was paused here for a passing sound, such as a call, and plays again when it ends.
+  bool _pausedPc = false;
+
+  /// The sound is the PC's: pausing it pauses the PC, as the PC's picture would otherwise run on unheard.
+  @override
+  void interrupt(Interruption why) {
+    if (!_wanted || !(link.state?.canControl ?? false)) return;
+    link.command('pause');
+    _pausedPc = why == Interruption.passing;
+    // Quiet now, not once the PC's next clock answer says it paused: the tick plays again only after this.
+    _holdUntil = _now() + 1500;
+    unawaited(_player?.pause());
+    unawaited(_askClock());
+  }
+
+  @override
+  void carryOn() {
+    if (!_pausedPc) return;
+    _pausedPc = false;
+    if (_wanted && (link.state?.canControl ?? false)) link.command('play');
+  }
+
+  // Headset buttons reach the PC's own media session (RemoteSession.kt), which is there while the sound is.
+  @override
+  void button(String action, int? value) {}
 
   @override
   void dispose() {
