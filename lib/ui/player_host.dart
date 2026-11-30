@@ -248,7 +248,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     final session = _Session(
       playback: playback,
       viewing: viewing,
-      opened: start(playback),
+      // Its error, if it fails, is the player's to show; closing waits for it either way (_stop).
+      opened: start(playback)..ignore(),
       pcName: pcName,
       settings: settings,
       onHandedToPc: onHandedToPc,
@@ -338,7 +339,10 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     // libmpv's picture must be off screen before the player goes.
     await WidgetsBinding.instance.endOfFrame;
     session.playback.cancelOpening(session.viewing);
-    await session.opened;
+    // A video that failed to open stops too: left as it was, the phone still counted it as open, out of sight.
+    try {
+      await session.opened;
+    } catch (_) {}
     await session.playback.stop(viewing: session.viewing);
     session.onClosed?.call();
   }

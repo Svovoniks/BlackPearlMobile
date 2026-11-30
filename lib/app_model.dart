@@ -244,6 +244,7 @@ class AppModel extends ChangeNotifier {
     _playback?.removeListener(_playbackChanged);
     _playback?.dispose();
     _playback = null;
+    _soundWasOn = _phoneWasPlaying = false;
     _connection = null;
     if (hold && connection != null && !connection.target.isPairing) {
       // Kept as it is, connected or trying, in case the code doesn't work.
@@ -277,14 +278,28 @@ class AppModel extends ChangeNotifier {
       !_linkKept!.halted;
 
   void _soundChanged() {
+    // The PC's sound asked for while a video plays on the phone: the phone's video pauses, rather than both playing at
+    // once or the PC's sound going straight back.
+    final on = _sound?.on ?? false;
+    if (on && !_soundWasOn && _phonePlays) unawaited(_playback!.player!.pause().catchError((Object _) {}));
+    _soundWasOn = on;
     _syncBackground();
     // The sound kept the link up in the background with the setting off; once it stops, the link goes as it would have.
     if (!_foreground && !settings.backgroundLink && !(_sound?.on ?? false) && _backgroundTimer == null) paused();
   }
 
-  // Watching a video on the phone plays its own sound: the PC's goes back to the PC.
+  bool _soundWasOn = false;
+  bool _phoneWasPlaying = false;
+  bool get _phonePlays => _playback?.player?.state.playing ?? false;
+
+  // A video starting to play on the phone plays its own sound: the PC's goes back to the PC. Only a start counts: a
+  // video merely open on the phone, paused or left over out of sight, took the PC's sound back a moment after every
+  // try to have it.
   void _playbackChanged() {
-    if ((_playback?.active ?? false) && (_sound?.on ?? false)) {
+    final plays = _phonePlays;
+    final started = plays && !_phoneWasPlaying;
+    _phoneWasPlaying = plays;
+    if (started && (_sound?.on ?? false)) {
       unawaited(_sound!.turnOff(message: 'The sound went back to the PC while this phone plays a video.'));
     }
     // The media controls are the PC's only while the phone plays nothing itself.

@@ -232,6 +232,27 @@ void main() {
       playback.dispose();
     });
 
+    testWidgets('a video whose opening failed with an error still stops when the player closes', (tester) async {
+      await pumpApp(tester);
+      unawaited(
+        host.open(
+          playback: playback,
+          pcName: 'Study',
+          start: (playback) async {
+            playback.debugShow(_Player(), const StreamInfo(id: 'a', title: 'Title a', hls: false, quality: 'original', qualities: ['original']));
+            throw StateError('the player could not open it');
+          },
+        ),
+      );
+      await settle(tester);
+      unawaited(host.close());
+      await settle(tester);
+      expect(host.playback, isNull);
+      expect(playback.active, isFalse, reason: 'left open, it counted as a video playing on the phone, out of sight');
+      expect(told(), contains('stream-stop'));
+      playback.dispose();
+    });
+
     testWidgets('a tap opens the player again over the window', (tester) async {
       await pumpApp(tester);
       await watch(tester, 'a', _Player());
