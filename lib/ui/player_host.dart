@@ -76,8 +76,9 @@ class PlayerRouteObserver extends NavigatorObserver {
 /// The phone's own player, above every page of the app (MaterialApp's builder). Opened, it fills the screen as a page
 /// of its own (PlayerScreen); swiped down, or left with Back, it shrinks to a small window at a side that plays on
 /// while the user browses, as YouTube's player does. A tap on the window opens the player again. As Android's picture in
-/// picture does, it moves with a finger and, let go, goes to the nearer side at that height; dropped on the ✕ that shows
-/// at the bottom while it moves, or with its own ✕, it closes the video; a pinch makes it larger or smaller. Leaving the
+/// picture does, it moves with a finger and, let go, goes to a side at that height (the one it was on, unless left past
+/// the middle or thrown sideways); dropped on the ✕ that shows at the bottom while it moves, or with its own ✕, it
+/// closes the video; a pinch makes it larger or smaller. Leaving the
 /// app while the window plays moves the video to picture in picture, as from the player.
 class PlayerHost extends StatefulWidget {
   const PlayerHost({super.key, required this.navigator, required this.observer, required this.child});
@@ -797,16 +798,22 @@ MiniPlace miniPlaceFor(Rect rect, Size screen, EdgeInsets bars, Offset velocity,
   return MiniPlace(right: wasRight ? across > 0.4 : across > 0.6, top: top);
 }
 
-/// The middle of the ✕ to drop the small window on at the bottom of a [screen] with [bars].
+/// The middle of the ✕ to drop the small window on at the bottom of a [screen] with [bars]: low over the tab bar, a
+/// finger's reach below where the window rests (see [miniOverDismiss]).
 @visibleForTesting
-Offset miniDismissCenter(Size screen, EdgeInsets bars) => Offset(screen.width / 2, screen.height - bars.bottom - 64);
+Offset miniDismissCenter(Size screen, EdgeInsets bars) => Offset(screen.width / 2, screen.height - bars.bottom - _dismissUp);
+
+/// How far the ✕'s middle is above the bottom, and how near it a finger pulls the window in: on the ✕ itself, which is
+/// 72 dp across. The window rests [_tabBarRoom] + [_margin] above the bottom at its lowest, so a finger holding it there,
+/// even by its bottom edge, is not on the ✕ as it moves across.
+const double _dismissUp = 48, _dismissReach = 36;
 
 /// Whether a finger moving the small window at [finger] holds it over the ✕ at the bottom: the finger on the ✕ itself
-/// (it is 72 dp across) pulls the window in, as Android's picture in picture does, and once [held] there it stays until
-/// the finger is well away, so it doesn't flicker at the edge.
+/// pulls the window in, as Android's picture in picture does, and once [held] there it stays until the finger is well
+/// away, so it doesn't flicker at the edge.
 @visibleForTesting
 bool miniOverDismiss(Offset finger, Size screen, EdgeInsets bars, {bool held = false}) =>
-    (finger - miniDismissCenter(screen, bars)).distance < (held ? 84 : 44);
+    (finger - miniDismissCenter(screen, bars)).distance < (held ? 84 : _dismissReach);
 
 /// Where a small window dragged to [rect] shows on a [screen] with [bars]: there, moved back inside the screen and clear
 /// of the system bars if any of it is past them, so it can't be dragged or thrown off the screen.
