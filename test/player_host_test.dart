@@ -264,6 +264,34 @@ void main() {
       playback.dispose();
     });
 
+    testWidgets('caught as it flies, the window stops under the finger; let go without a move, it goes on to its corner', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+      await tester.flingFrom(tester.getTopLeft(window) + const Offset(16, 50), const Offset(120, -160), 2500);
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final caught = tester.getRect(window);
+      final finger = await tester.startGesture(caught.topLeft + const Offset(16, 30));
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(tester.getRect(window), caught, reason: 'held where it was caught');
+      await finger.cancel();
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final end = tester.getRect(window);
+      expect(end.center.dx, greaterThan(screen.width / 2));
+      expect(end.center.dy, lessThan(screen.height / 2));
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
     testWidgets('another video started while one plays in the window stops that one first', (tester) async {
       await pumpApp(tester);
       await watch(tester, 'a', _Player());

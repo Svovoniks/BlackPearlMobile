@@ -212,8 +212,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     _barSource?.removeListener(_barChanged);
     WidgetsBinding.instance.removeObserver(this);
     widget.observer.popupOnTop.removeListener(_rebuild);
-    _flier.dispose();
     _leaveMini();
+    _flier.dispose();
     super.dispose();
   }
 
@@ -355,6 +355,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   }
 
   void _leaveMini() {
+    // A throw still flying ends with the window.
+    _land();
     final session = _session;
     if (_player != null || _subscriptions.isNotEmpty) _follow(null);
     if (pip.onToggle == _pipToggle) pip.onToggle = null;
@@ -501,7 +503,10 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     final to = miniWindowRect(screen, _bars, dragged.width / dragged.height, corner, pcBar: _bar);
     // As fast as the finger was going, within reason, and springing a little past the corner before it settles.
     final thrown = Offset(velocity.dx.clamp(-6000.0, 6000.0), velocity.dy.clamp(-6000.0, 6000.0));
-    _flight = (SpringSimulation(_spring, dragged.left, to.left, thrown.dx), SpringSimulation(_spring, dragged.top, to.top, thrown.dy));
+    _flight = (
+      SpringSimulation(_spring, dragged.left, to.left, thrown.dx, tolerance: _settled),
+      SpringSimulation(_spring, dragged.top, to.top, thrown.dy, tolerance: _settled),
+    );
     _flier
       ..stop()
       ..start();
@@ -513,6 +518,21 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   }
 
   static final _spring = SpringDescription.withDampingRatio(mass: 1, stiffness: 320, ratio: 0.8);
+  // Within half a pixel and barely moving, it is there.
+  static const _settled = Tolerance(distance: 0.5, velocity: 20);
+
+  // A finger on the window as it flies holds it where it is: the drag that follows starts from there, and a tap, or a
+  // touch that comes to nothing, lets it go on into its corner.
+  void _catch() {
+    if (_flight == null) return;
+    _flier.stop();
+    _flight = null;
+  }
+
+  void _uncaught() {
+    if (_flung == null || _dragged != null) return;
+    setState(_land);
+  }
 
   void _fly(Duration elapsed) {
     final flight = _flight;
@@ -563,6 +583,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
                   duration: const Duration(milliseconds: 150),
                   child: GestureDetector(
                     onTap: expand,
+                    onPanDown: (_) => _catch(),
+                    onPanCancel: _uncaught,
                     onPanStart: _dragStart,
                     onPanUpdate: _dragUpdate,
                     onPanEnd: _dragEnd,
