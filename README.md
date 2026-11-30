@@ -86,8 +86,9 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   on the phone or on the PC from where it continues. A video played from a queue steps through the queue: Previous,
   Next, the up-next card and Loop all follow it, on the phone and on the PC. The player's Up next page lists the show's
   episodes or a queue and switches between them, as the PC's queue menu does, and the Remote tab's Up next lists what
-  the PC plays through, to start another video of it there. While the phone waits for an answer from the PC, the player
-  holds back its next reads for a few seconds, so the answer isn't queued behind more video.
+  the PC plays through, to start another video of it there. Both load the whole list first, then open with the playing
+  video's row in view, without scrolling to it. While the phone waits for an answer from the PC, the player holds back
+  its next reads for a few seconds, so the answer isn't queued behind more video.
 - **Picture in picture (Android).** While a video plays, in the player or in the app's small window, leaving the app
   (Home, or switching apps) moves it to a small window with Play/Pause; the player's picture-in-picture button does it
   at once. Back from there, the player opens. A video left without picture in

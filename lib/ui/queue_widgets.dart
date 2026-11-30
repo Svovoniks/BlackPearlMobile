@@ -43,12 +43,81 @@ double queueRowExtentOf(BuildContext context) {
   return (math.max(58.0, text) + 16 + 2).ceilToDouble();
 }
 
-/// Scrolls [controller]'s list of rows [extent] high so row [index] sits a quarter of the way down.
-void showQueueRow(ScrollController controller, int index, double extent) {
-  if (index < 0 || !controller.hasClients) return;
-  final position = controller.position;
-  final target = (index * extent - position.viewportDimension * 0.25).clamp(0.0, position.maxScrollExtent);
-  unawaited(controller.animateTo(target, duration: const Duration(milliseconds: 250), curve: Curves.easeOut));
+/// Where a list of [count] rows [extent] high, with [bottom] room under them, shows row [index] a quarter of the way down
+/// its [viewport] (as high as the rows, or less): from the top, as far as the list scrolls. The top for no row.
+@visibleForTesting
+double queueRowOffset({required int index, required int count, required double extent, required double viewport, double bottom = 16}) {
+  if (index < 0) return 0;
+  final end = math.max(0.0, count * extent + bottom - viewport);
+  return (index * extent - viewport * 0.25).clamp(0.0, end);
+}
+
+/// A whole list's rows, [count] of them, the playing one [current] (-1 for none). It opens with that row a quarter of the
+/// way down, already there rather than scrolling to it, and scrolls to it again when another one plays. Rows are built as
+/// they scroll into view, so pictures load a screen at a time.
+///
+/// Give it the whole list, and a new key for another list: it is laid out with its rows as they are when it first
+/// shows, and a list whose rows come in while it shows isn't measured again until it scrolls.
+class QueueRows extends StatefulWidget {
+  const QueueRows({super.key, required this.count, required this.current, required this.row});
+  final int count;
+  final int current;
+  final Widget Function(BuildContext context, int index) row;
+
+  @override
+  State<QueueRows> createState() => _QueueRowsState();
+}
+
+class _QueueRowsState extends State<QueueRows> {
+  static const _padding = EdgeInsets.fromLTRB(10, 0, 10, 16);
+  ScrollController? _scroll;
+
+  @override
+  void didUpdateWidget(QueueRows old) {
+    super.didUpdateWidget(old);
+    if (widget.current == old.current || widget.current < 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final scroll = _scroll;
+      if (!mounted || scroll == null || !scroll.hasClients) return;
+      final position = scroll.position;
+      final target = queueRowOffset(
+        index: widget.current,
+        count: widget.count,
+        extent: queueRowExtentOf(context),
+        viewport: position.viewportDimension,
+        bottom: _padding.bottom,
+      );
+      unawaited(scroll.animateTo(target, duration: const Duration(milliseconds: 250), curve: Curves.easeOut));
+    });
+  }
+
+  @override
+  void dispose() {
+    _scroll?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final extent = queueRowExtentOf(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // As high as the rows, up to the room there is: where it opens is known before it is laid out.
+        final viewport = math.min(constraints.maxHeight, widget.count * extent + _padding.vertical);
+        final scroll = _scroll ??= ScrollController(
+          initialScrollOffset: queueRowOffset(index: widget.current, count: widget.count, extent: extent, viewport: viewport, bottom: _padding.bottom),
+        );
+        return ListView.builder(
+          controller: scroll,
+          shrinkWrap: true,
+          padding: _padding,
+          itemExtent: extent,
+          itemCount: widget.count,
+          itemBuilder: widget.row,
+        );
+      },
+    );
+  }
 }
 
 /// The PC's saved queues, from its `queues` answer.
@@ -648,7 +717,8 @@ class _RemoteUpNextState extends State<_RemoteUpNext> {
   LibraryListing? _listing;
   String? _error;
   bool _busy = false;
-  final ScrollController _scroll = ScrollController();
+  // The list is whole (or as whole as it got): its rows show from then on.
+  bool _loaded = false;
 
   @override
   void initState() {
@@ -671,7 +741,6 @@ class _RemoteUpNextState extends State<_RemoteUpNext> {
   void dispose() {
     widget.link.removeListener(_linkChanged);
     _listing?.dispose();
-    _scroll.dispose();
     super.dispose();
   }
 
@@ -684,14 +753,9 @@ class _RemoteUpNextState extends State<_RemoteUpNext> {
     });
     final listing = _listing;
     // Another show's episode: its own episodes are the list now.
+    // Otherwise the playing row moves, and the list scrolls to it (QueueRows).
     if (_selected == null && _mediaId != null && (listing == null || (!listing.loading && !listing.entries.any((e) => e.id == _mediaId)))) {
       _open();
-      return;
-    }
-    if (listing != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && identical(listing, _listing)) showQueueRow(_scroll, listing.entries.indexWhere(_current), queueRowExtentOf(context));
-      });
     }
   }
 
@@ -707,14 +771,12 @@ class _RemoteUpNextState extends State<_RemoteUpNext> {
       ?..addListener(() {
         if (mounted) setState(() {});
       });
+    _loaded = false;
     if (listing != null) {
       unawaited(
         loadWholeList(listing, mustHave: _mediaId).then((_) {
-          // The playing video's row comes into view once the list is there.
-          if (!mounted || !identical(listing, _listing)) return;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) showQueueRow(_scroll, listing.entries.indexWhere(_current), queueRowExtentOf(context));
-          });
+          // The whole list shows at once, open at the playing video's row.
+          if (mounted && identical(listing, _listing)) setState(() => _loaded = true);
         }),
       );
     }
@@ -798,7 +860,7 @@ class _RemoteUpNextState extends State<_RemoteUpNext> {
                     title: 'Choose a queue',
                     text: 'The PC plays a video from it, then goes on through it.',
                   )
-                : entries.isEmpty && listing.loading
+                : !_loaded
                 ? const Padding(
                     padding: EdgeInsets.all(32),
                     child: Center(child: CircularProgressIndicator(color: Palette.accent, strokeWidth: 2.5)),
@@ -811,16 +873,13 @@ class _RemoteUpNextState extends State<_RemoteUpNext> {
                   )
                 : Builder(
                     builder: (context) {
-                      // One row is the playing one, also when the video is in the list twice. Rows are built as they
-                      // scroll into view, so pictures load a screen at a time.
+                      // One row is the playing one, also when the video is in the list twice.
                       final at = entries.indexWhere(_current);
-                      return ListView.builder(
-                        controller: _scroll,
-                        shrinkWrap: true,
-                        padding: const EdgeInsets.fromLTRB(10, 0, 10, 16),
-                        itemExtent: queueRowExtentOf(context),
-                        itemCount: entries.length,
-                        itemBuilder: (context, i) => QueueEntryRow(
+                      return QueueRows(
+                        key: ObjectKey(listing),
+                        count: entries.length,
+                        current: at,
+                        row: (context, i) => QueueEntryRow(
                           link: widget.link,
                           entry: entries[i],
                           current: i == at,
