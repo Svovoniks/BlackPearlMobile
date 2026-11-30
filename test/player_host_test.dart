@@ -228,6 +228,42 @@ void main() {
       playback.dispose();
     });
 
+    testWidgets('thrown, the window flies on from where it was let go into the corner it was thrown at, on the screen', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final start = tester.getRect(window);
+      expect(start.center.dx, lessThan(screen.width / 2), reason: 'bottom left at first');
+      // A quick throw up and to the right, from beside Play/Pause.
+      await tester.flingFrom(start.topLeft + const Offset(16, 50), const Offset(120, -160), 2500);
+      final letGo = tester.getRect(window);
+      await tester.pump(const Duration(milliseconds: 16));
+      final next = tester.getRect(window);
+      // It goes on the way it was thrown from where the finger left it, rather than jumping or stopping.
+      expect(next.left, greaterThan(letGo.left));
+      expect(next.top, lessThan(letGo.top));
+      final seen = <Rect>[];
+      for (var i = 0; i < 90; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        seen.add(tester.getRect(window));
+      }
+      for (final rect in seen) {
+        expect(rect.left, greaterThanOrEqualTo(0));
+        expect(rect.top, greaterThanOrEqualTo(0));
+        expect(rect.right, lessThanOrEqualTo(screen.width));
+        expect(rect.bottom, lessThanOrEqualTo(screen.height));
+      }
+      final end = seen.last;
+      expect(end.center.dx, greaterThan(screen.width / 2));
+      expect(end.center.dy, lessThan(screen.height / 2));
+      expect(seen[seen.length - 2], end, reason: 'settled');
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
     testWidgets('another video started while one plays in the window stops that one first', (tester) async {
       await pumpApp(tester);
       await watch(tester, 'a', _Player());

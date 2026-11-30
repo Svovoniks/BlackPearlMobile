@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -119,7 +120,7 @@ class _Session {
   TransitionRoute<PlayerExit>? route;
 }
 
-class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
+class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   _Session? _session;
   bool _mini = false;
   bool _starting = false;
@@ -128,6 +129,10 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
   // section button and the play buttons at the ends of rows are on the right.
   Alignment _corner = Alignment.bottomLeft;
   Rect? _dragged;
+  // Let go, it flies on to its corner from where it was and as fast as it was thrown, on a spring (see _dragEnd).
+  Rect? _flung;
+  (SpringSimulation, SpringSimulation)? _flight;
+  late final Ticker _flier = createTicker(_fly);
 
   // The system bars' room, as last seen with the bars showing: the full-screen player hides them, and still needs to know
   // where the small window will be.
@@ -207,6 +212,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
     _barSource?.removeListener(_barChanged);
     WidgetsBinding.instance.removeObserver(this);
     widget.observer.popupOnTop.removeListener(_rebuild);
+    _flier.dispose();
     _leaveMini();
     super.dispose();
   }
@@ -297,6 +303,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
     _leaveMini();
     _session = null;
     _dragged = null;
+    _land();
     if (mounted) setState(() => _mini = false);
     final route = session.route;
     session.route = null;
@@ -464,11 +471,13 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
     return width > 0 && height > 0 ? width / height : 16 / 9;
   }
 
-  Rect _windowRect(Size screen) => _dragged ?? miniRectFor(screen, _aspect);
+  Rect _windowRect(Size screen) => _dragged ?? _flung ?? miniRectFor(screen, _aspect);
 
   void _dragStart(DragStartDetails details) {
     final screen = MediaQuery.sizeOf(context);
+    // Caught in flight, it stays under the finger from where it is.
     final rect = _windowRect(screen);
+    _land();
     _held = details.globalPosition - rect.topLeft;
     setState(() => _dragged = rect);
   }
@@ -488,10 +497,41 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
     if (dragged == null) return;
     final screen = MediaQuery.sizeOf(context);
     final velocity = details.velocity.pixelsPerSecond;
+    final corner = miniCorner(dragged, screen, velocity);
+    final to = miniWindowRect(screen, _bars, dragged.width / dragged.height, corner, pcBar: _bar);
+    // As fast as the finger was going, within reason, and springing a little past the corner before it settles.
+    final thrown = Offset(velocity.dx.clamp(-6000.0, 6000.0), velocity.dy.clamp(-6000.0, 6000.0));
+    _flight = (SpringSimulation(_spring, dragged.left, to.left, thrown.dx), SpringSimulation(_spring, dragged.top, to.top, thrown.dy));
+    _flier
+      ..stop()
+      ..start();
     setState(() {
       _dragged = null;
-      _corner = miniCorner(dragged, screen, velocity);
+      _flung = dragged;
+      _corner = corner;
     });
+  }
+
+  static final _spring = SpringDescription.withDampingRatio(mass: 1, stiffness: 320, ratio: 0.8);
+
+  void _fly(Duration elapsed) {
+    final flight = _flight;
+    final flung = _flung;
+    if (flight == null || flung == null || !mounted) return _land();
+    final t = elapsed.inMicroseconds / Duration.microsecondsPerSecond;
+    final (x, y) = flight;
+    if (x.isDone(t) && y.isDone(t)) {
+      setState(_land);
+      return;
+    }
+    // Still on the screen, also as it springs past a corner by the edge.
+    setState(() => _flung = miniKeptOnScreen(Offset(x.x(t), y.x(t)) & flung.size, MediaQuery.sizeOf(context), _bars));
+  }
+
+  void _land() {
+    _flier.stop();
+    _flight = null;
+    _flung = null;
   }
 
   @override
@@ -513,7 +553,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver {
           if (mini && !inPip)
             AnimatedPositioned.fromRect(
               rect: _windowRect(view.size),
-              duration: _dragged != null ? Duration.zero : const Duration(milliseconds: 220),
+              duration: _dragged != null || _flung != null ? Duration.zero : const Duration(milliseconds: 220),
               curve: Curves.easeOutCubic,
               child: IgnorePointer(
                 ignoring: hidden,
@@ -567,10 +607,11 @@ Rect miniWindowRect(Size screen, EdgeInsets bars, double aspect, Alignment corne
   return Rect.fromLTWH(left, math.max(bars.top, top), width, height);
 }
 
-/// Where a small window let go at [rect] with [velocity] goes: the corner nearest where it was thrown.
+/// Where a small window let go at [rect] with [velocity] goes: the corner nearest where it would coast to, as far as a
+/// fifth of a second at that speed takes it.
 @visibleForTesting
 Alignment miniCorner(Rect rect, Size screen, Offset velocity) {
-  final aim = rect.center + velocity * 0.12;
+  final aim = rect.center + velocity * 0.2;
   return Alignment(aim.dx < screen.width / 2 ? -1 : 1, aim.dy < screen.height / 2 ? -1 : 1);
 }
 
