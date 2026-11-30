@@ -77,12 +77,13 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   On the picture, or on the controls over it (the top bar and the dock), as in YouTube's player: elsewhere a swipe down
   shrinks the player into the small window, and a swipe up in full screen opens Up next. A pinch zooms the picture to fill the screen and back, and holding a finger on it plays
   at twice the speed until it lifts.
-- **The small window.** A swipe down on the player, its ⌄ button or Back shrinks it into a small window in a corner of
+- **The small window.** A swipe down on the player, its ⌄ button or Back shrinks it into a small window at a side of
   the app, and the video plays on while the Library, Search and the rest are used. A tap opens the player again,
-  Play/Pause and ✕ are on the window, and a drag moves it to another corner: let go, it flies on as fast as it was
-  thrown into the corner it was thrown toward, staying on the screen, and ✕ closes the video. It steps aside while a
-  sheet or a dialog is open. Another video started on the phone, a title played on the PC, or another PC chosen, stops
-  it first.
+  Play/Pause and ✕ are on the window. As Android's picture in picture does, it moves with a finger and, let go, flies
+  on as fast as it was thrown to the nearer side, at the height it was dropped or thrown to, staying on the screen;
+  dropped on the ✕ that shows at the bottom while it moves, it closes the video, as its own ✕ does; and a pinch makes
+  it larger or smaller, a size it keeps. It steps aside while a sheet or a dialog is open. Another video started on the
+  phone, a title played on the PC, or another PC chosen, stops it first.
 - **Queues.** The PC's saved queues (its Queues page) are in the Library's Queues section: each opens its videos in order, with Play
   on the phone or on the PC from where it continues. A video played from a queue steps through the queue: Previous,
   Next, the up-next card and Loop all follow it, on the phone and on the PC. The player's Up next page lists the show's
