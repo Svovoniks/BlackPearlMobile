@@ -74,7 +74,7 @@ class PlayerRouteObserver extends NavigatorObserver {
 }
 
 /// The phone's own player, above every page of the app (MaterialApp's builder). Opened, it fills the screen as a page
-/// of its own (PlayerScreen); swiped down, or left with Back, it shrinks to a small window in a corner that plays on
+/// of its own (PlayerScreen); swiped down, or left with Back, it shrinks to a small window at a side that plays on
 /// while the user browses, as YouTube's player does. A tap on the window opens the player again. As Android's picture in
 /// picture does, it moves with a finger and, let go, goes to the nearer side at that height; dropped on the ✕ that shows
 /// at the bottom while it moves, or with its own ✕, it closes the video; a pinch makes it larger or smaller. Leaving the
@@ -132,7 +132,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   MiniPlace _place = const MiniPlace(right: false);
   double _scale = 1;
   Rect? _dragged;
-  // Let go, it flies on to its corner from where it was and as fast as it was thrown, on a spring (see _dragEnd).
+  // Let go, it flies on to its place from where it was and as fast as it was thrown, on a spring (see _settleMove).
   Rect? _flung;
   (SpringSimulation, SpringSimulation)? _flight;
   late final Ticker _flier = createTicker(_fly);
@@ -359,8 +359,11 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   }
 
   void _leaveMini() {
-    // A throw still flying ends with the window.
+    // A throw still flying, or a move or a pinch under way, ends with the window.
     _land();
+    _liveScale = null;
+    _pinching = false;
+    _overDismiss = false;
     final session = _session;
     if (_player != null || _subscriptions.isNotEmpty) _follow(null);
     if (pip.onToggle == _pipToggle) pip.onToggle = null;
@@ -498,6 +501,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     setState(() {
       _dragged = rect;
       _pinching = details.pointerCount > 1;
+      // A second finger takes it off the ✕: two fingers resize it.
+      if (_pinching) _overDismiss = false;
     });
   }
 
@@ -523,7 +528,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     // Its middle moves as the fingers' middle does.
     final center = _moveFrom.center + (details.focalPoint - _fingerFrom);
     final rect = miniKeptOnScreen(Rect.fromCenter(center: center, width: size.width, height: size.height), screen, _bars);
-    final over = !_pinching && details.pointerCount == 1 && miniOverDismiss(details.focalPoint, screen, _bars);
+    // Where the window's middle would be, not the finger, which may hold it by an edge.
+    final over = !_pinching && details.pointerCount == 1 && miniOverDismiss(rect.center, screen, _bars);
     if (over != _overDismiss) {
       if (over) unawaited(HapticFeedback.lightImpact());
       _easing?.cancel();
@@ -539,10 +545,16 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   }
 
   void _moveEnd(ScaleEndDetails details) {
-    final dragged = _dragged;
-    if (dragged == null) return;
     // Fingers still on it: the move goes on from here when they move (see _moveStart).
     if (details.pointerCount > 0) return;
+    _settleMove(details.velocity.pixelsPerSecond);
+  }
+
+  // Let go: onto the ✕, or on to its place. Once the fingers that moved it are all up, also when the move had no end of
+  // its own (fingers lifted one after another without moving in between, see _fingerUp).
+  void _settleMove(Offset velocity) {
+    final dragged = _dragged;
+    if (dragged == null || !mounted) return;
     final screen = MediaQuery.sizeOf(context);
     final over = _overDismiss;
     _scale = _liveScale ?? _scale;
@@ -554,7 +566,6 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
       unawaited(close());
       return;
     }
-    final velocity = details.velocity.pixelsPerSecond;
     final place = miniPlaceFor(dragged, screen, velocity);
     final to = miniWindowRect(screen, _bars, dragged.width / dragged.height, place, pcBar: _bar, scale: _scale);
     // As fast as the finger was going, within reason, and springing a little past its place before it settles.
@@ -588,12 +599,28 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     _caught = true;
   }
 
-  // After the tap, if one, has opened the player from where the window is.
-  void _lifted() => scheduleMicrotask(() {
-    if (!mounted || !_caught || _dragged != null) return;
-    _caught = false;
-    if (_flung != null) setState(_land);
-  });
+  // The fingers on the window. Once the last is up, and after the gestures have had it (a tap opening the player from
+  // where the window is, or the move's end), a catch that came to nothing lets go, and a move still under way ends.
+  int _fingers = 0;
+
+  void _fingerDown() {
+    _fingers++;
+    _catch();
+    // A second finger takes it off the ✕ at once: two fingers resize it.
+    if (_fingers > 1 && _overDismiss) setState(() => _overDismiss = false);
+  }
+
+  void _fingerUp() {
+    _fingers = math.max(0, _fingers - 1);
+    if (_fingers > 0) return;
+    scheduleMicrotask(() {
+      if (!mounted || _fingers > 0) return;
+      if (_dragged != null) return _settleMove(Offset.zero);
+      if (!_caught) return;
+      _caught = false;
+      if (_flung != null) setState(_land);
+    });
+  }
 
   void _fly(Duration elapsed) {
     final flight = _flight;
@@ -672,9 +699,9 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
                   opacity: hidden ? 0 : 1,
                   duration: const Duration(milliseconds: 150),
                   child: Listener(
-                    onPointerDown: (_) => _catch(),
-                    onPointerUp: (_) => _lifted(),
-                    onPointerCancel: (_) => _lifted(),
+                    onPointerDown: (_) => _fingerDown(),
+                    onPointerUp: (_) => _fingerUp(),
+                    onPointerCancel: (_) => _fingerUp(),
                     child: GestureDetector(
                       onTap: expand,
                       onScaleStart: _moveStart,

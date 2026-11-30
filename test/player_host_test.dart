@@ -348,7 +348,7 @@ void main() {
       final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
       final target = miniDismissCenter(screen, MediaQuery.of(tester.element(window)).viewPadding);
       final start = tester.getRect(window);
-      final finger = await tester.startGesture(start.topLeft + const Offset(16, 30));
+      final finger = await tester.startGesture(start.center);
       await finger.moveBy(const Offset(0, -30));
       await tester.pump(const Duration(milliseconds: 50));
       await finger.moveTo(target);
@@ -361,6 +361,36 @@ void main() {
       expect(window, findsNothing);
       expect(told(), contains('stream-stop'));
       expect(host.playback, isNull);
+      playback.dispose();
+    });
+
+    testWidgets('a second finger on the window as it is held on the ✕ takes it off; both up, it rests at a side', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final target = miniDismissCenter(screen, MediaQuery.of(tester.element(window)).viewPadding);
+      final start = tester.getRect(window);
+      final one = await tester.startGesture(start.center, pointer: 1);
+      await one.moveBy(const Offset(0, -30));
+      await tester.pump(const Duration(milliseconds: 50));
+      await one.moveTo(target);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(tester.getRect(window).center, target);
+      final two = await tester.startGesture(target + const Offset(30, -10), pointer: 2);
+      await tester.pump(const Duration(milliseconds: 50));
+      await two.up();
+      await one.up();
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(told(), isNot(contains('stream-stop')));
+      final end = tester.getRect(window);
+      expect(end.left == 12 || end.right == screen.width - 12, isTrue, reason: '$end');
+      expect(end.width, start.width);
+      unawaited(host.close());
+      await settle(tester);
       playback.dispose();
     });
 
@@ -383,9 +413,13 @@ void main() {
       for (var i = 0; i < 60; i++) {
         await tester.pump(const Duration(milliseconds: 16));
       }
+      final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
       final end = tester.getRect(window);
       expect(end.width, greaterThan(start.width * 1.3));
       expect(end.width / end.height, closeTo(start.width / start.height, 0.01));
+      // Both fingers up at once, it still goes on to rest against a side, at the size it was pinched to.
+      expect(end.left == 12 || end.right == screen.width - 12, isTrue, reason: '$end');
+      expect(host.miniRectFor(screen, end.width / end.height), end);
       // Into the player and back, it keeps that size.
       await tester.tapAt(end.topLeft + const Offset(16, 50));
       await settle(tester);
