@@ -488,8 +488,12 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
 
   Rect _windowRect(Size screen) {
     final dragged = _dragged;
-    // Over the ✕ at the bottom, it shows small on it, as it would go.
-    if (dragged != null && _overDismiss) return Rect.fromCenter(center: miniDismissCenter(screen, _bars), width: 96, height: 96 * dragged.height / dragged.width);
+    // Over the ✕ at the bottom, it shows small on it, as it would go: within 96 dp each way, so a tall video's window
+    // stays on the screen there too.
+    if (dragged != null && _overDismiss) {
+      final small = 96 / math.max(dragged.width, dragged.height);
+      return Rect.fromCenter(center: miniDismissCenter(screen, _bars), width: dragged.width * small, height: dragged.height * small);
+    }
     return dragged ?? _flung ?? miniRectFor(screen, _aspect);
   }
 

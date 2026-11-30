@@ -87,7 +87,7 @@ void main() {
       expect(right(at(208), const Offset(-1200, 900), wasRight: true), isFalse);
     });
 
-    test('dropped on the ✕ at the bottom, closes; near it is on it', () {
+    test('the ✕ at the bottom pulls the window in only with the finger on it, and holds it until well away', () {
       final target = miniDismissCenter(phone, bars);
       expect(target.dx, 200);
       expect(target.dy, greaterThan(800 - 16 - 72 - 12));
