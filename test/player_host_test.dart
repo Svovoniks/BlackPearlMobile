@@ -16,8 +16,8 @@ void main() {
   const bars = EdgeInsets.only(top: 24, bottom: 16);
 
   group('the small window', () {
-    test('sits in the bottom right corner, above the tab bar, under half the phone wide', () {
-      final rect = miniWindowRect(phone, bars, 16 / 9, Alignment.bottomRight);
+    test('sits at the bottom on the right, above the tab bar, under half the phone wide', () {
+      final rect = miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: true));
       expect(rect.width, closeTo(400 * 0.46, 0.01));
       expect(rect.height, closeTo(rect.width * 9 / 16, 0.01));
       expect(rect.right, 400 - 12);
@@ -26,34 +26,54 @@ void main() {
     });
 
     test('keeps above the bar that shows what the PC plays', () {
-      final plain = miniWindowRect(phone, bars, 16 / 9, Alignment.bottomLeft);
-      final above = miniWindowRect(phone, bars, 16 / 9, Alignment.bottomLeft, pcBar: true);
+      final plain = miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: false));
+      final above = miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: false), pcBar: true);
       expect(above.bottom, plain.bottom - 58);
       expect(above.left, 12);
     });
 
-    test('keeps to the corner it was moved to, clear of the status bar at the top', () {
-      final rect = miniWindowRect(phone, bars, 16 / 9, Alignment.topLeft);
+    test('keeps to the side and the height it was moved to, clear of the status bar and the tab bar', () {
+      final rect = miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: false, top: 300));
       expect(rect.left, 12);
-      expect(rect.top, greaterThan(24));
+      expect(rect.top, 300);
+      expect(miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: false, top: 0)).top, greaterThan(24));
+      expect(miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: true, top: 790)), miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: true)));
+    });
+
+    test('a pinch makes it larger or smaller, within limits', () {
+      final usual = miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: true));
+      final larger = miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: true), scale: 1.5);
+      expect(larger.width, closeTo(usual.width * 1.5, 0.01));
+      expect(larger.right, usual.right);
+      expect(miniScaleWithin(phone, 1.3), 1.3);
+      expect(miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: true), scale: miniScaleWithin(phone, 0.1)).width, closeTo(120, 0.01));
+      expect(miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: true), scale: miniScaleWithin(phone, 9)).width, lessThan(phone.width - 24));
     });
 
     test('a tall video is as high as a wide one is wide, but narrow', () {
-      final tall = miniWindowRect(phone, bars, 9 / 16, Alignment.bottomRight);
+      final tall = miniWindowRect(phone, bars, 9 / 16, const MiniPlace(right: true));
       expect(tall.height, greaterThan(tall.width));
       expect(tall.width / tall.height, closeTo(9 / 16, 0.01));
     });
 
     test('is no larger than 260 dp wide on a tablet', () {
-      expect(miniWindowRect(const Size(1200, 1900), bars, 16 / 9, Alignment.bottomRight).width, 260);
+      expect(miniWindowRect(const Size(1200, 1900), bars, 16 / 9, const MiniPlace(right: true)).width, 260);
     });
 
-    test('let go, goes to the corner nearest where it was thrown', () {
+    test('let go, goes to the nearer side at its height, or where it was thrown', () {
       final middle = Rect.fromCenter(center: const Offset(200, 400), width: 180, height: 100);
-      expect(miniCorner(middle.shift(const Offset(-50, 200)), phone, Offset.zero), Alignment.bottomLeft);
-      expect(miniCorner(middle.shift(const Offset(50, -200)), phone, Offset.zero), Alignment.topRight);
-      // Thrown up from the bottom left, it goes to the top.
-      expect(miniCorner(middle.shift(const Offset(-50, 100)), phone, const Offset(0, -3000)), Alignment.topLeft);
+      expect(miniPlaceFor(middle.shift(const Offset(-50, 200)), phone, Offset.zero), const MiniPlace(right: false, top: 550));
+      expect(miniPlaceFor(middle.shift(const Offset(50, -200)), phone, Offset.zero), const MiniPlace(right: true, top: 150));
+      // Thrown up and to the right from the left, it goes up the right side.
+      expect(miniPlaceFor(middle.shift(const Offset(-50, 100)), phone, const Offset(1500, -1000)), const MiniPlace(right: true, top: 250));
+    });
+
+    test('dropped on the ✕ at the bottom, closes; near it is on it', () {
+      final target = miniDismissCenter(phone, bars);
+      expect(target.dx, 200);
+      expect(target.dy, greaterThan(800 - 16 - 72 - 12));
+      expect(miniOverDismiss(target + const Offset(30, -40), phone, bars), isTrue);
+      expect(miniOverDismiss(target + const Offset(0, -150), phone, bars), isFalse);
     });
 
     test('dragged past an edge, stays on screen and clear of the system bars', () {
@@ -287,6 +307,91 @@ void main() {
       final end = tester.getRect(window);
       expect(end.center.dx, greaterThan(screen.width / 2));
       expect(end.center.dy, lessThan(screen.height / 2));
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
+    testWidgets('let go, the window goes to the nearer side at the height it was dropped', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final start = tester.getRect(window);
+      // Slowly up and a little to the right, still on the left half.
+      final finger = await tester.startGesture(start.topLeft + const Offset(16, 30));
+      for (var i = 1; i <= 20; i++) {
+        await finger.moveBy(const Offset(4, -12));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      final dropped = tester.getRect(window);
+      await finger.up();
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final end = tester.getRect(window);
+      expect(end.left, start.left, reason: 'against the left side');
+      expect(end.top, closeTo(dropped.top, 4), reason: 'where it was dropped, not in a corner');
+      expect(end.top, lessThan(start.top - 150));
+      expect(end.center.dy, lessThan(screen.height));
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
+    testWidgets('dropped on the ✕ that shows at the bottom while it moves, the window closes the video', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final target = miniDismissCenter(screen, MediaQuery.of(tester.element(window)).viewPadding);
+      final start = tester.getRect(window);
+      final finger = await tester.startGesture(start.topLeft + const Offset(16, 30));
+      await finger.moveBy(const Offset(0, -30));
+      await tester.pump(const Duration(milliseconds: 50));
+      await finger.moveTo(target);
+      await tester.pump(const Duration(milliseconds: 200));
+      // Small on the ✕, as it would go.
+      expect(tester.getRect(window).center, target);
+      expect(told(), isNot(contains('stream-stop')));
+      await finger.up();
+      await settle(tester);
+      expect(window, findsNothing);
+      expect(told(), contains('stream-stop'));
+      expect(host.playback, isNull);
+      playback.dispose();
+    });
+
+    testWidgets('a pinch makes the window larger, and it stays that size', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final start = tester.getRect(window);
+      final center = start.center;
+      final one = await tester.startGesture(center - const Offset(20, 0), pointer: 1);
+      final two = await tester.startGesture(center + const Offset(20, 0), pointer: 2);
+      for (var i = 0; i < 10; i++) {
+        await one.moveBy(const Offset(-4, 0));
+        await two.moveBy(const Offset(4, 0));
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      await one.up();
+      await two.up();
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final end = tester.getRect(window);
+      expect(end.width, greaterThan(start.width * 1.3));
+      expect(end.width / end.height, closeTo(start.width / start.height, 0.01));
+      // Into the player and back, it keeps that size.
+      await tester.tapAt(end.topLeft + const Offset(16, 50));
+      await settle(tester);
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      expect(tester.getRect(window).width, closeTo(end.width, 0.5));
       unawaited(host.close());
       await settle(tester);
       playback.dispose();

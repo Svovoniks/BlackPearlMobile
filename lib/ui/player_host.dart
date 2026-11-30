@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -74,9 +75,10 @@ class PlayerRouteObserver extends NavigatorObserver {
 
 /// The phone's own player, above every page of the app (MaterialApp's builder). Opened, it fills the screen as a page
 /// of its own (PlayerScreen); swiped down, or left with Back, it shrinks to a small window in a corner that plays on
-/// while the user browses, as YouTube's player does. A tap on the window opens the player again; dragged, it moves to
-/// another corner, staying on screen; its ✕ closes the video. Leaving the app while the window plays moves the video to
-/// picture in picture, as from the player.
+/// while the user browses, as YouTube's player does. A tap on the window opens the player again. As Android's picture in
+/// picture does, it moves with a finger and, let go, goes to the nearer side at that height; dropped on the ✕ that shows
+/// at the bottom while it moves, or with its own ✕, it closes the video; a pinch makes it larger or smaller. Leaving the
+/// app while the window plays moves the video to picture in picture, as from the player.
 class PlayerHost extends StatefulWidget {
   const PlayerHost({super.key, required this.navigator, required this.observer, required this.child});
   final GlobalKey<NavigatorState> navigator;
@@ -125,9 +127,10 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   bool _mini = false;
   bool _starting = false;
 
-  // The corner the small window keeps to, and where it is while a finger drags it. Bottom left at first: the Library's
-  // section button and the play buttons at the ends of rows are on the right.
-  Alignment _corner = Alignment.bottomLeft;
+  // Where the small window rests, how large it is, and where it is while a finger moves it. Bottom left at first: the
+  // Library's section button and the play buttons at the ends of rows are on the right.
+  MiniPlace _place = const MiniPlace(right: false);
+  double _scale = 1;
   Rect? _dragged;
   // Let go, it flies on to its corner from where it was and as fast as it was thrown, on a spring (see _dragEnd).
   Rect? _flung;
@@ -213,6 +216,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     WidgetsBinding.instance.removeObserver(this);
     widget.observer.popupOnTop.removeListener(_rebuild);
     _leaveMini();
+    _easing?.cancel();
     _flier.dispose();
     super.dispose();
   }
@@ -462,9 +466,9 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
 
   // ---- Where the small window is ----
 
-  /// Where the small window shows a video of [aspect] (width / height) on a screen of [screen], in the corner it keeps
-  /// to: for the player screen, which shrinks into it.
-  Rect miniRectFor(Size screen, double aspect) => miniWindowRect(screen, _bars, aspect, _corner, pcBar: _bar);
+  /// Where the small window shows a video of [aspect] (width / height) on a screen of [screen], in the place it keeps to:
+  /// for the player screen, which shrinks into it.
+  Rect miniRectFor(Size screen, double aspect) => miniWindowRect(screen, _bars, aspect, _place, pcBar: _bar, scale: _scale);
 
   double get _aspect {
     final state = _session?.playback.player?.state;
@@ -473,35 +477,87 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     return width > 0 && height > 0 ? width / height : 16 / 9;
   }
 
-  Rect _windowRect(Size screen) => _dragged ?? _flung ?? miniRectFor(screen, _aspect);
+  Rect _windowRect(Size screen) {
+    final dragged = _dragged;
+    // Over the ✕ at the bottom, it shows small on it, as it would go.
+    if (dragged != null && _overDismiss) return Rect.fromCenter(center: miniDismissCenter(screen, _bars), width: 96, height: 96 * dragged.height / dragged.width);
+    return dragged ?? _flung ?? miniRectFor(screen, _aspect);
+  }
 
-  void _dragStart(DragStartDetails details) {
+  // A move or a pinch: one finger moves the window, two also make it larger or smaller. Each time the fingers change, it
+  // goes on from where the window is.
+  void _moveStart(ScaleStartDetails details) {
     final screen = MediaQuery.sizeOf(context);
     // Caught in flight, it stays under the finger from where it is.
-    final rect = _windowRect(screen);
+    final rect = _dragged ?? _windowRect(screen);
     _land();
-    _held = details.globalPosition - rect.topLeft;
-    setState(() => _dragged = rect);
+    _caught = false;
+    _moveFrom = rect;
+    _fingerFrom = details.focalPoint;
+    _scaleFrom = _liveScale ?? _scale;
+    setState(() {
+      _dragged = rect;
+      _pinching = details.pointerCount > 1;
+    });
   }
 
-  // Where the finger holds the window, from its top left: it moves with the finger, but not off the screen.
-  Offset _held = Offset.zero;
+  Rect _moveFrom = Rect.zero;
+  Offset _fingerFrom = Offset.zero;
+  double _scaleFrom = 1;
+  // The size a pinch has made the window so far, until it is let go.
+  double? _liveScale;
+  bool _pinching = false;
+  bool _overDismiss = false;
+  // The window easing onto the ✕ or off it, rather than jumping.
+  Timer? _easing;
 
-  void _dragUpdate(DragUpdateDetails details) {
-    final dragged = _dragged;
-    if (dragged == null) return;
-    final place = (details.globalPosition - _held) & dragged.size;
-    setState(() => _dragged = miniKeptOnScreen(place, MediaQuery.sizeOf(context), _bars));
-  }
-
-  void _dragEnd(DragEndDetails details) {
-    final dragged = _dragged;
-    if (dragged == null) return;
+  void _moveUpdate(ScaleUpdateDetails details) {
+    if (_dragged == null) return;
     final screen = MediaQuery.sizeOf(context);
+    var size = _moveFrom.size;
+    if (details.pointerCount > 1) {
+      final scale = miniScaleWithin(screen, _scaleFrom * details.scale);
+      _liveScale = scale;
+      size = miniWindowRect(screen, _bars, _aspect, _place, scale: scale).size;
+    }
+    // Its middle moves as the fingers' middle does.
+    final center = _moveFrom.center + (details.focalPoint - _fingerFrom);
+    final rect = miniKeptOnScreen(Rect.fromCenter(center: center, width: size.width, height: size.height), screen, _bars);
+    final over = !_pinching && details.pointerCount == 1 && miniOverDismiss(details.focalPoint, screen, _bars);
+    if (over != _overDismiss) {
+      if (over) unawaited(HapticFeedback.lightImpact());
+      _easing?.cancel();
+      _easing = Timer(const Duration(milliseconds: 160), () {
+        _easing = null;
+        _rebuild();
+      });
+    }
+    setState(() {
+      _dragged = rect;
+      _overDismiss = over;
+    });
+  }
+
+  void _moveEnd(ScaleEndDetails details) {
+    final dragged = _dragged;
+    if (dragged == null) return;
+    // Fingers still on it: the move goes on from here when they move (see _moveStart).
+    if (details.pointerCount > 0) return;
+    final screen = MediaQuery.sizeOf(context);
+    final over = _overDismiss;
+    _scale = _liveScale ?? _scale;
+    _liveScale = null;
+    _pinching = false;
+    _overDismiss = false;
+    if (over) {
+      setState(() => _dragged = null);
+      unawaited(close());
+      return;
+    }
     final velocity = details.velocity.pixelsPerSecond;
-    final corner = miniCorner(dragged, screen, velocity);
-    final to = miniWindowRect(screen, _bars, dragged.width / dragged.height, corner, pcBar: _bar);
-    // As fast as the finger was going, within reason, and springing a little past the corner before it settles.
+    final place = miniPlaceFor(dragged, screen, velocity);
+    final to = miniWindowRect(screen, _bars, dragged.width / dragged.height, place, pcBar: _bar, scale: _scale);
+    // As fast as the finger was going, within reason, and springing a little past its place before it settles.
     final thrown = Offset(velocity.dx.clamp(-6000.0, 6000.0), velocity.dy.clamp(-6000.0, 6000.0));
     _flight = (
       SpringSimulation(_spring, dragged.left, to.left, thrown.dx, tolerance: _settled),
@@ -512,8 +568,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
       ..start();
     setState(() {
       _dragged = null;
-      _flung = dragged;
-      _corner = corner;
+      _flung = Rect.fromLTWH(dragged.left, dragged.top, to.width, to.height);
+      _place = place;
     });
   }
 
@@ -521,18 +577,23 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   // Within half a pixel and barely moving, it is there.
   static const _settled = Tolerance(distance: 0.5, velocity: 20);
 
-  // A finger on the window as it flies holds it where it is: the drag that follows starts from there, and a tap, or a
-  // touch that comes to nothing, lets it go on into its corner.
+  // A finger on the window as it flies holds it where it is: the move that follows starts from there, and a tap, or a
+  // touch that comes to nothing, lets it go on to its place.
+  bool _caught = false;
+
   void _catch() {
     if (_flight == null) return;
     _flier.stop();
     _flight = null;
+    _caught = true;
   }
 
-  void _uncaught() {
-    if (_flung == null || _dragged != null) return;
-    setState(_land);
-  }
+  // After the tap, if one, has opened the player from where the window is.
+  void _lifted() => scheduleMicrotask(() {
+    if (!mounted || !_caught || _dragged != null) return;
+    _caught = false;
+    if (_flung != null) setState(_land);
+  });
 
   void _fly(Duration elapsed) {
     final flight = _flight;
@@ -544,7 +605,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
       setState(_land);
       return;
     }
-    // Still on the screen, also as it springs past a corner by the edge.
+    // Still on the screen, also as it springs past its place by the edge.
     setState(() => _flung = miniKeptOnScreen(Offset(x.x(t), y.x(t)) & flung.size, MediaQuery.sizeOf(context), _bars));
   }
 
@@ -564,16 +625,45 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     final player = session?.playback.player;
     final controller = player == null ? null : videoControllerFor(player);
     final hidden = widget.observer.popupOnTop.value;
+    final moving = mini && !inPip && _dragged != null && !_pinching;
     return _HostScope(
       host: this,
       child: Stack(
         fit: StackFit.expand,
         children: [
           widget.child,
+          // While the window moves, a ✕ at the bottom to drop it on, which closes the video.
+          if (mini && !inPip)
+            Positioned.fromRect(
+              rect: Rect.fromCenter(center: miniDismissCenter(view.size, _bars), width: 72, height: 72),
+              child: IgnorePointer(
+                child: AnimatedOpacity(
+                  opacity: moving ? 1 : 0,
+                  duration: const Duration(milliseconds: 150),
+                  child: AnimatedScale(
+                    scale: !moving ? 0.6 : (_overDismiss ? 1 : 0.8),
+                    duration: const Duration(milliseconds: 150),
+                    curve: Curves.easeOutBack,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: _overDismiss ? Colors.white : const Color(0xCC1B1F1D),
+                        boxShadow: const [BoxShadow(color: Color(0x66000000), blurRadius: 12)],
+                      ),
+                      child: Icon(Icons.close_rounded, size: 32, color: _overDismiss ? Colors.black : Colors.white),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (mini && !inPip)
             AnimatedPositioned.fromRect(
               rect: _windowRect(view.size),
-              duration: _dragged != null || _flung != null ? Duration.zero : const Duration(milliseconds: 220),
+              duration: _easing != null
+                  ? const Duration(milliseconds: 150)
+                  : _dragged != null || _flung != null
+                  ? Duration.zero
+                  : const Duration(milliseconds: 220),
               curve: Curves.easeOutCubic,
               child: IgnorePointer(
                 ignoring: hidden,
@@ -581,18 +671,21 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
                   // Out of the way of a sheet or a dialog, which may have buttons where it is.
                   opacity: hidden ? 0 : 1,
                   duration: const Duration(milliseconds: 150),
-                  child: GestureDetector(
-                    onTap: expand,
-                    onPanDown: (_) => _catch(),
-                    onPanCancel: _uncaught,
-                    onPanStart: _dragStart,
-                    onPanUpdate: _dragUpdate,
-                    onPanEnd: _dragEnd,
-                    child: MiniPlayer(
-                      playback: session.playback,
-                      controller: controller,
-                      onPlayPause: _playOrPause,
-                      onClose: () => unawaited(close()),
+                  child: Listener(
+                    onPointerDown: (_) => _catch(),
+                    onPointerUp: (_) => _lifted(),
+                    onPointerCancel: (_) => _lifted(),
+                    child: GestureDetector(
+                      onTap: expand,
+                      onScaleStart: _moveStart,
+                      onScaleUpdate: _moveUpdate,
+                      onScaleEnd: _moveEnd,
+                      child: MiniPlayer(
+                        playback: session.playback,
+                        controller: controller,
+                        onPlayPause: _playOrPause,
+                        onClose: () => unawaited(close()),
+                      ),
                     ),
                   ),
                 ),
@@ -616,26 +709,66 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
 /// showing what the PC plays when it is there.
 const double _margin = 12, _tabBarRoom = 72, _pcBarRoom = 58, _topRoom = 56;
 
-/// The small window's place on a [screen] with [bars] (the system bars' room), for a video of [aspect], in [corner].
-/// About as wide as YouTube's: under half the phone's width, a tall video narrower and as high.
+/// Where the small window rests, as in Android's picture in picture: against the left or the right side, at a height.
+@immutable
+class MiniPlace {
+  const MiniPlace({required this.right, this.top = double.infinity});
+  final bool right;
+
+  /// Its top, kept clear of the status bar and of the tab bar (see [miniWindowRect]): infinity is as low as it goes.
+  final double top;
+
+  @override
+  bool operator ==(Object other) => other is MiniPlace && other.right == right && other.top == top;
+
+  @override
+  int get hashCode => Object.hash(right, top);
+
+  @override
+  String toString() => 'MiniPlace(${right ? 'right' : 'left'}, $top)';
+}
+
+double _baseWidth(Size screen) => (screen.shortestSide * 0.46).clamp(140.0, 260.0);
+
+/// The small window's place on a [screen] with [bars] (the system bars' room), for a video of [aspect], at [place],
+/// [scale] times its usual size. Usually about as wide as YouTube's: under half the phone's width, a tall video narrower
+/// and as high.
 @visibleForTesting
-Rect miniWindowRect(Size screen, EdgeInsets bars, double aspect, Alignment corner, {bool pcBar = false}) {
-  final base = (screen.shortestSide * 0.46).clamp(140.0, 260.0);
+Rect miniWindowRect(Size screen, EdgeInsets bars, double aspect, MiniPlace place, {bool pcBar = false, double scale = 1}) {
+  final base = _baseWidth(screen) * scale;
   final shape = aspect.clamp(0.56, 2.4);
   final width = shape >= 1 ? base : base * 0.75 * shape;
   final height = shape >= 1 ? base / shape : base * 0.75;
-  final left = corner.x < 0 ? bars.left + _margin : screen.width - bars.right - _margin - width;
-  final top = corner.y < 0 ? bars.top + _topRoom : screen.height - bars.bottom - _tabBarRoom - (pcBar ? _pcBarRoom : 0) - _margin - height;
-  return Rect.fromLTWH(left, math.max(bars.top, top), width, height);
+  final left = place.right ? screen.width - bars.right - _margin - width : bars.left + _margin;
+  final highest = bars.top + _topRoom;
+  final lowest = screen.height - bars.bottom - _tabBarRoom - (pcBar ? _pcBarRoom : 0) - _margin - height;
+  return Rect.fromLTWH(left, math.max(bars.top, place.top.clamp(highest, math.max(highest, lowest))), width, height);
 }
 
-/// Where a small window let go at [rect] with [velocity] goes: the corner nearest where it would coast to, as far as a
-/// fifth of a second at that speed takes it.
+/// How much larger or smaller than usual a pinch can make the small window on a [screen]: from about 120 dp wide to
+/// most of the phone's width, as Android's picture in picture.
 @visibleForTesting
-Alignment miniCorner(Rect rect, Size screen, Offset velocity) {
-  final aim = rect.center + velocity * 0.2;
-  return Alignment(aim.dx < screen.width / 2 ? -1 : 1, aim.dy < screen.height / 2 ? -1 : 1);
+double miniScaleWithin(Size screen, double scale) {
+  final base = _baseWidth(screen);
+  return scale.clamp(math.min(1.0, 120 / base), math.max(1.0, (screen.shortestSide - 2 * _margin) * 0.85 / base));
 }
+
+/// Where a small window let go at [rect] with [velocity] goes: the side nearer where it would coast to, at the height it
+/// would coast to, as far as a fifth of a second at that speed takes it.
+@visibleForTesting
+MiniPlace miniPlaceFor(Rect rect, Size screen, Offset velocity) {
+  final aim = rect.center + velocity * 0.2;
+  return MiniPlace(right: aim.dx >= screen.width / 2, top: rect.top + velocity.dy * 0.2);
+}
+
+/// The middle of the ✕ to drop the small window on at the bottom of a [screen] with [bars].
+@visibleForTesting
+Offset miniDismissCenter(Size screen, EdgeInsets bars) => Offset(screen.width / 2, screen.height - bars.bottom - 64);
+
+/// Whether a finger moving the small window at [finger] holds it over the ✕ at the bottom: near it, as Android's picture
+/// in picture pulls it in.
+@visibleForTesting
+bool miniOverDismiss(Offset finger, Size screen, EdgeInsets bars) => (finger - miniDismissCenter(screen, bars)).distance < 72;
 
 /// Where a small window dragged to [rect] shows on a [screen] with [bars]: there, moved back inside the screen and clear
 /// of the system bars if any of it is past them, so it can't be dragged or thrown off the screen.
