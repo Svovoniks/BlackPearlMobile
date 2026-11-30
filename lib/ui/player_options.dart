@@ -441,8 +441,8 @@ class _UpNextListState extends State<UpNextList> {
   late String? _selected = widget.playback.followed?.id;
   LibraryListing? _listing;
   bool _following = false;
-  // Scrolled to the playing video's row once the list is there.
-  final ScrollController _scroll = ScrollController();
+  // The list is whole (or as whole as it got): its rows show from then on, open at the playing video's row.
+  bool _loaded = false;
 
   PhonePlayback get playback => widget.playback;
 
@@ -460,7 +460,6 @@ class _UpNextListState extends State<UpNextList> {
   @override
   void dispose() {
     _listing?.dispose();
-    _scroll.dispose();
     super.dispose();
   }
 
@@ -483,13 +482,16 @@ class _UpNextListState extends State<UpNextList> {
       ..addListener(() {
         if (mounted) setState(() {});
       });
-    setState(() => _following = follow);
+    setState(() {
+      _following = follow;
+      _loaded = false;
+    });
     await loadWholeList(listing, mustHave: stream.id);
     if (!mounted || !identical(listing, _listing)) return;
     if (follow && listing.error == null) playback.followList(_queue, listing.entries);
-    setState(() => _following = false);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) showQueueRow(_scroll, listing.entries.indexWhere(_current), queueRowExtentOf(context));
+    setState(() {
+      _following = false;
+      _loaded = true;
     });
   }
 
@@ -532,7 +534,7 @@ class _UpNextListState extends State<UpNextList> {
           ),
         ),
         Flexible(
-          child: listing == null || (entries.isEmpty && listing.loading)
+          child: listing == null || !_loaded
               ? const Padding(padding: EdgeInsets.all(28), child: Center(child: CircularProgressIndicator(color: Palette.accent, strokeWidth: 2.5)))
               : entries.isEmpty
               ? Padding(
@@ -544,16 +546,13 @@ class _UpNextListState extends State<UpNextList> {
                 )
               : Builder(
                   builder: (context) {
-                    // One row is the playing one, also when the video is in the list twice. Rows are built as they
-                    // scroll into view, so pictures load a screen at a time.
+                    // One row is the playing one, also when the video is in the list twice.
                     final at = entries.indexWhere(_current);
-                    return ListView.builder(
-                      controller: _scroll,
-                      shrinkWrap: true,
-                      padding: const EdgeInsets.fromLTRB(10, 0, 10, 16),
-                      itemExtent: queueRowExtentOf(context),
-                      itemCount: entries.length,
-                      itemBuilder: (context, i) => _row(entries[i], current: i == at),
+                    return QueueRows(
+                      key: ObjectKey(listing),
+                      count: entries.length,
+                      current: at,
+                      row: (context, i) => _row(entries[i], current: i == at),
                     );
                   },
                 ),
