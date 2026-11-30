@@ -76,8 +76,9 @@ class PlayerRouteObserver extends NavigatorObserver {
 /// The phone's own player, above every page of the app (MaterialApp's builder). Opened, it fills the screen as a page
 /// of its own (PlayerScreen); swiped down, or left with Back, it shrinks to a small window at a side that plays on
 /// while the user browses, as YouTube's player does. A tap on the window opens the player again. As Android's picture in
-/// picture does, it moves with a finger and, let go, goes to the nearer side at that height; dropped on the ✕ that shows
-/// at the bottom while it moves, or with its own ✕, it closes the video; a pinch makes it larger or smaller. Leaving the
+/// picture does, it moves with a finger and, let go, goes to a side at that height (the one it was on, unless left past
+/// the middle or thrown sideways); dropped on the ✕ that shows at the bottom while it moves, or with its own ✕, it
+/// closes the video; a pinch makes it larger or smaller. Leaving the
 /// app while the window plays moves the video to picture in picture, as from the player.
 class PlayerHost extends StatefulWidget {
   const PlayerHost({super.key, required this.navigator, required this.observer, required this.child});
@@ -365,6 +366,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   void _leaveMini() {
     // A throw still flying, or a move or a pinch under way, ends with the window.
     _land();
+    _dragged = null;
     _liveScale = null;
     _pinching = false;
     _overDismiss = false;
@@ -486,8 +488,12 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
 
   Rect _windowRect(Size screen) {
     final dragged = _dragged;
-    // Over the ✕ at the bottom, it shows small on it, as it would go.
-    if (dragged != null && _overDismiss) return Rect.fromCenter(center: miniDismissCenter(screen, _bars), width: 96, height: 96 * dragged.height / dragged.width);
+    // Over the ✕ at the bottom, it shows small on it, as it would go: within 96 dp each way, so a tall video's window
+    // stays on the screen there too.
+    if (dragged != null && _overDismiss) {
+      final small = 96 / math.max(dragged.width, dragged.height);
+      return Rect.fromCenter(center: miniDismissCenter(screen, _bars), width: dragged.width * small, height: dragged.height * small);
+    }
     return dragged ?? _flung ?? miniRectFor(screen, _aspect);
   }
 
@@ -532,8 +538,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     // Its middle moves as the fingers' middle does.
     final center = _moveFrom.center + (details.focalPoint - _fingerFrom);
     final rect = miniKeptOnScreen(Rect.fromCenter(center: center, width: size.width, height: size.height), screen, _bars);
-    // Where the window's middle would be, not the finger, which may hold it by an edge.
-    final over = !_pinching && details.pointerCount == 1 && miniOverDismiss(rect.center, screen, _bars);
+    // Only with the finger on the ✕ itself: the window passes close to it on its way along the bottom.
+    final over = !_pinching && details.pointerCount == 1 && miniOverDismiss(details.focalPoint, screen, _bars, held: _overDismiss);
     if (over != _overDismiss) {
       if (over) unawaited(HapticFeedback.lightImpact());
       _easing?.cancel();
@@ -570,7 +576,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
       unawaited(close());
       return;
     }
-    final place = miniPlaceFor(dragged, screen, velocity);
+    final place = miniPlaceFor(dragged, screen, _bars, velocity, wasRight: _place.right);
     final to = miniWindowRect(screen, _bars, dragged.width / dragged.height, place, pcBar: _bar, scale: _scale);
     // As fast as the finger was going, within reason, and springing a little past its place before it settles.
     final thrown = Offset(velocity.dx.clamp(-6000.0, 6000.0), velocity.dy.clamp(-6000.0, 6000.0));
@@ -784,22 +790,38 @@ double miniScaleWithin(Size screen, double scale) {
   return scale.clamp(math.min(1.0, 120 / base), math.max(1.0, (screen.shortestSide - 2 * _margin) * 0.85 / base));
 }
 
-/// Where a small window let go at [rect] with [velocity] goes: the side nearer where it would coast to, at the height it
-/// would coast to, as far as a fifth of a second at that speed takes it.
+/// Where a small window let go at [rect] with [velocity] goes, from the side it was on ([wasRight]): at the height it would
+/// coast to, as far as a fifth of a second at that speed takes it, and on the same side unless it was meant to change:
+/// thrown sideways (fast, and more sideways than a throw up or down that drifts), or left well past the middle of its
+/// way across. A move up or down a side doesn't take it across.
 @visibleForTesting
-MiniPlace miniPlaceFor(Rect rect, Size screen, Offset velocity) {
-  final aim = rect.center + velocity * 0.2;
-  return MiniPlace(right: aim.dx >= screen.width / 2, top: rect.top + velocity.dy * 0.2);
+MiniPlace miniPlaceFor(Rect rect, Size screen, EdgeInsets bars, Offset velocity, {required bool wasRight}) {
+  final top = rect.top + velocity.dy * 0.2;
+  if (velocity.dx.abs() >= 800 && velocity.dx.abs() >= velocity.dy.abs() * 0.7) return MiniPlace(right: velocity.dx > 0, top: top);
+  final least = bars.left + _margin;
+  final most = screen.width - bars.right - _margin - rect.width;
+  if (most <= least) return MiniPlace(right: wasRight, top: top);
+  // How far across it is, from 0 against the left side to 1 against the right: past 60% of the way to change sides.
+  final across = (rect.left - least) / (most - least);
+  return MiniPlace(right: wasRight ? across > 0.4 : across > 0.6, top: top);
 }
 
-/// The middle of the ✕ to drop the small window on at the bottom of a [screen] with [bars].
+/// The middle of the ✕ to drop the small window on at the bottom of a [screen] with [bars]: low over the tab bar, a
+/// finger's reach below where the window rests (see [miniOverDismiss]).
 @visibleForTesting
-Offset miniDismissCenter(Size screen, EdgeInsets bars) => Offset(screen.width / 2, screen.height - bars.bottom - 64);
+Offset miniDismissCenter(Size screen, EdgeInsets bars) => Offset(screen.width / 2, screen.height - bars.bottom - _dismissUp);
 
-/// Whether a finger moving the small window at [finger] holds it over the ✕ at the bottom: near it, as Android's picture
-/// in picture pulls it in.
+/// How far the ✕'s middle is above the bottom, and how near it a finger pulls the window in: on the ✕ itself, which is
+/// 72 dp across. The window rests [_tabBarRoom] + [_margin] above the bottom at its lowest, so a finger holding it there,
+/// even by its bottom edge, is not on the ✕ as it moves across.
+const double _dismissUp = 48, _dismissReach = 36;
+
+/// Whether a finger moving the small window at [finger] holds it over the ✕ at the bottom: the finger on the ✕ itself
+/// pulls the window in, as Android's picture in picture does, and once [held] there it stays until the finger is well
+/// away, so it doesn't flicker at the edge.
 @visibleForTesting
-bool miniOverDismiss(Offset finger, Size screen, EdgeInsets bars) => (finger - miniDismissCenter(screen, bars)).distance < 72;
+bool miniOverDismiss(Offset finger, Size screen, EdgeInsets bars, {bool held = false}) =>
+    (finger - miniDismissCenter(screen, bars)).distance < (held ? 84 : _dismissReach);
 
 /// Where a small window dragged to [rect] shows on a [screen] with [bars]: there, moved back inside the screen and clear
 /// of the system bars if any of it is past them, so it can't be dragged or thrown off the screen.

@@ -60,20 +60,46 @@ void main() {
       expect(miniWindowRect(const Size(1200, 1900), bars, 16 / 9, const MiniPlace(right: true)).width, 260);
     });
 
-    test('let go, goes to the nearer side at its height, or where it was thrown', () {
+    test('let go, rests at its height, on the side it is well across to or was thrown to', () {
       final middle = Rect.fromCenter(center: const Offset(200, 400), width: 180, height: 100);
-      expect(miniPlaceFor(middle.shift(const Offset(-50, 200)), phone, Offset.zero), const MiniPlace(right: false, top: 550));
-      expect(miniPlaceFor(middle.shift(const Offset(50, -200)), phone, Offset.zero), const MiniPlace(right: true, top: 150));
+      MiniPlace from(Rect rect, Offset velocity, {required bool wasRight}) => miniPlaceFor(rect, phone, bars, velocity, wasRight: wasRight);
+      expect(from(middle.shift(const Offset(-50, 200)), Offset.zero, wasRight: false), const MiniPlace(right: false, top: 550));
+      expect(from(middle.shift(const Offset(80, -200)), Offset.zero, wasRight: false), const MiniPlace(right: true, top: 150));
       // Thrown up and to the right from the left, it goes up the right side.
-      expect(miniPlaceFor(middle.shift(const Offset(-50, 100)), phone, const Offset(1500, -1000)), const MiniPlace(right: true, top: 250));
+      expect(from(middle.shift(const Offset(-50, 100)), const Offset(1500, -1000), wasRight: false), const MiniPlace(right: true, top: 250));
     });
 
-    test('dropped on the ✕ at the bottom, closes; near it is on it', () {
+    test('keeps its side unless it is left well past the middle or thrown sideways', () {
+      // 180 wide on a 400 screen: its left goes from 12 to 208.
+      Rect at(double left) => Rect.fromLTWH(left, 400, 180, 100);
+      bool right(Rect rect, Offset velocity, {required bool wasRight}) => miniPlaceFor(rect, phone, bars, velocity, wasRight: wasRight).right;
+      // Just past the middle isn't enough, either way.
+      expect(right(at(120), Offset.zero, wasRight: false), isFalse);
+      expect(right(at(100), Offset.zero, wasRight: true), isTrue);
+      expect(right(at(140), Offset.zero, wasRight: false), isTrue);
+      expect(right(at(80), Offset.zero, wasRight: true), isFalse);
+      // A flick up or down a side that drifts sideways stays on its side.
+      expect(right(at(12), const Offset(600, -2500), wasRight: false), isFalse);
+      expect(right(at(30), const Offset(900, 3000), wasRight: false), isFalse);
+      expect(right(at(208), const Offset(-600, 2000), wasRight: true), isTrue);
+      // A throw sideways crosses, also from against its side.
+      expect(right(at(12), const Offset(1200, -300), wasRight: false), isTrue);
+      expect(right(at(208), const Offset(-1200, 900), wasRight: true), isFalse);
+    });
+
+    test('the ✕ at the bottom pulls the window in only with the finger on it, and holds it until well away', () {
       final target = miniDismissCenter(phone, bars);
       expect(target.dx, 200);
       expect(target.dy, greaterThan(800 - 16 - 72 - 12));
-      expect(miniOverDismiss(target + const Offset(30, -40), phone, bars), isTrue);
-      expect(miniOverDismiss(target + const Offset(0, -150), phone, bars), isFalse);
+      // The finger on the ✕ itself, not just near it; once there, it holds until well away.
+      expect(miniOverDismiss(target + const Offset(20, -20), phone, bars), isTrue);
+      expect(miniOverDismiss(target + const Offset(30, -50), phone, bars), isFalse);
+      expect(miniOverDismiss(target + const Offset(30, -50), phone, bars, held: true), isTrue);
+      expect(miniOverDismiss(target + const Offset(0, -150), phone, bars, held: true), isFalse);
+      // A finger anywhere on the window where it rests at the bottom, also on its bottom edge, is not on the ✕.
+      final resting = miniWindowRect(phone, bars, 16 / 9, const MiniPlace(right: false));
+      expect(miniOverDismiss(Offset(target.dx, resting.bottom), phone, bars), isFalse);
+      expect(miniOverDismiss(Offset(target.dx, resting.bottom + 10), phone, bars), isTrue);
     });
 
     test('dragged past an edge, stays on screen and clear of the system bars', () {
@@ -333,7 +359,7 @@ void main() {
       playback.dispose();
     });
 
-    testWidgets('let go, the window goes to the nearer side at the height it was dropped', (tester) async {
+    testWidgets('let go, the window rests against its side at the height it was dropped', (tester) async {
       await pumpApp(tester);
       await watch(tester, 'a', _Player());
       await tester.binding.handlePopRoute();
@@ -356,6 +382,116 @@ void main() {
       expect(end.top, closeTo(dropped.top, 4), reason: 'where it was dropped, not in a corner');
       expect(end.top, lessThan(start.top - 150));
       expect(end.center.dy, lessThan(screen.height));
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
+    testWidgets('moved along the bottom to the other side, past the ✕, the window is not pulled onto it', (tester) async {
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final target = miniDismissCenter(screen, MediaQuery.of(tester.element(window)).viewPadding);
+      final start = tester.getRect(window);
+      final finger = await tester.startGesture(start.center);
+      // A little lower than it rests, then across: its middle passes over the ✕, the finger (30 dp higher) not on it.
+      await finger.moveBy(const Offset(0, -30));
+      await tester.pump(const Duration(milliseconds: 50));
+      await finger.moveBy(const Offset(0, 76));
+      await tester.pump(const Duration(milliseconds: 50));
+      var nearest = double.infinity;
+      for (var i = 0; i < 30; i++) {
+        await finger.moveBy(const Offset(16, 0));
+        await tester.pump(const Duration(milliseconds: 30));
+        final rect = tester.getRect(window);
+        expect(rect.width, start.width, reason: 'not shrunk onto the ✕');
+        final away = (rect.center - target).distance;
+        if (away < nearest) nearest = away;
+      }
+      expect(nearest, lessThan(36));
+      await tester.pump(const Duration(milliseconds: 200));
+      await finger.up();
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(told(), isNot(contains('stream-stop')));
+      expect(tester.getRect(window).right, screen.width - 12);
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
+    testWidgets('held by its bottom edge and moved straight across from where it rests, the window is not pulled onto the ✕', (tester) async {
+      tester.view.physicalSize = const Size(400, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final start = tester.getRect(window);
+      final finger = await tester.startGesture(start.bottomLeft + const Offset(20, -3));
+      for (var i = 0; i < 40; i++) {
+        await finger.moveBy(const Offset(8, 0));
+        await tester.pump(const Duration(milliseconds: 30));
+        expect(tester.getRect(window).width, start.width, reason: 'not shrunk onto the ✕ at step $i');
+      }
+      await tester.pump(const Duration(milliseconds: 200));
+      await finger.up();
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(told(), isNot(contains('stream-stop')));
+      expect(tester.getRect(window).right, 400 - 12);
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
+    testWidgets('the video gone while the window is moved, the finger lifted after doesn\'t move where the window rests', (tester) async {
+      tester.view.physicalSize = const Size(400, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      const screen = Size(400, 800);
+      final rests = host.miniRectFor(screen, 16 / 9);
+      final finger = await tester.startGesture(tester.getCenter(window));
+      for (var i = 0; i < 12; i++) {
+        await finger.moveBy(const Offset(18, -18));
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      expect(tester.getRect(window).left, greaterThan(rests.left + 150));
+      host.drop(playback);
+      await settle(tester);
+      expect(window, findsNothing);
+      await finger.up();
+      await settle(tester);
+      expect(host.miniRectFor(screen, 16 / 9), rests);
+      playback.dispose();
+    });
+
+    testWidgets('flicked up its side with a drift sideways, the window stays on that side', (tester) async {
+      // A phone's width: the drift alone would carry its middle past the screen's.
+      tester.view.physicalSize = const Size(400, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final start = tester.getRect(window);
+      await tester.flingFrom(start.topLeft + const Offset(16, 50), const Offset(60, -200), 2500);
+      for (var i = 0; i < 90; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final end = tester.getRect(window);
+      expect(end.left, start.left);
+      expect(end.top, lessThan(start.top - 200));
       unawaited(host.close());
       await settle(tester);
       playback.dispose();
