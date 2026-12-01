@@ -10,10 +10,11 @@ import { conversionStreamId, LibraryError } from './library.js';
 import { MediaServer, ReadError } from './media.js';
 import { Converter } from './converter.js';
 import { makePicture } from './jpeg.js';
+import { createHash } from 'node:crypto';
 
 const { PeerConnection } = nodeDataChannel;
 
-export const allFeatures = ['library', 'watch', 'queues', 'unwatched', 'mark-watched', 'shuffle', 'tracks'];
+export const allFeatures = ['library', 'watch', 'queues', 'unwatched', 'mark-watched', 'shuffle', 'tracks', 'sound'];
 export const defaultFeatures = ['library', 'watch', 'mark-watched', 'queues', 'unwatched'];
 const pairingLifetimeMs = 10 * 60 * 1000;
 const libraryWaitMs = 15000;
@@ -42,6 +43,8 @@ export class StandinPc {
     this.live = live;
     /** Phone → its conversion made while it watches. */
     this.converters = new Map();
+    /** Sound on the phone: by phone, { session, source, converter } while it listens. */
+    this.listeners = new Map();
     this.library = library;
     this.video = video;
     this.log = log;
@@ -394,7 +397,11 @@ export class StandinPc {
   // ---------------------------------------------------------------------------------------------------------------
   // remote-v1
 
-  send(session, message) {
+  send(session, message, delayMs = 0) {
+    if (delayMs > 0) {
+      setTimeout(() => this.send(session, message), delayMs);
+      return;
+    }
     if (session.closed || !session.remote) return;
     try {
       if (session.remote.isOpen()) session.remote.sendMessage(JSON.stringify(message));
@@ -438,6 +445,10 @@ export class StandinPc {
       case 'progress':
       case 'mark-watched':
         return session.greeted && (!session.pairing || session.pairedPhoneId) ? this.onLibrary(session, message) : undefined;
+      case 'listen':
+        return session.greeted && session.pairedPhoneId ? this.onListen(session, message) : undefined;
+      case 'clock':
+        return session.greeted && session.pairedPhoneId ? this.onClock(session, message) : undefined;
       case 'stream-stop':
         session.stream = null;
         this.dropConversion(session);
@@ -569,6 +580,7 @@ export class StandinPc {
   }
 
   broadcastState() {
+    this.syncSound();
     const state = this.currentState();
     for (const session of this.sessions.values()) {
       if (session.greeted && (!session.pairing || session.pairedPhoneId)) this.send(session, state);
@@ -668,6 +680,78 @@ export class StandinPc {
     }
     this.broadcastState();
     return this.state.room !== null;
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Sound on the phone (`sound` in --features, with --convert)
+
+  /** The video playing, as the sound stream and the clock name it. */
+  soundSource() {
+    return this.state.media && this.state.mediaId ? createHash('sha256').update(this.state.mediaId).digest('hex').slice(0, 16) : null;
+  }
+
+  onListen(session, message) {
+    const key = this.phoneOf(session);
+    if (message.on !== true) {
+      this.endSound(key, null);
+      this.send(session, { type: 'listen', request: message.request, on: false });
+      return;
+    }
+    if (!this.live) return this.error(session, 'failed', 'This stand-in PC sends its sound only with --convert.', message.request);
+    if (this.state.room) return this.error(session, 'in-room', "Sound on the phone isn't available in a room.", message.request);
+    const known = this.listeners.get(key);
+    if (known) known.session = session;
+    else this.listeners.set(key, { session, source: undefined, converter: null });
+    this.send(session, { type: 'listen', request: message.request, on: true });
+    if (known) this.tellSound(this.listeners.get(key));
+    this.syncSound();
+  }
+
+  async onClock(session, message) {
+    // A slower link: the question takes STANDIN_LATENCY_MS to arrive, and the answer as long again.
+    const latency = Number(process.env.STANDIN_LATENCY_MS) || 0;
+    if (latency) await new Promise((r) => setTimeout(r, latency));
+    const state = this.currentState();
+    this.send(session, { type: 'clock', request: message.request, source: this.soundSource(), positionMs: state.media ? state.positionMs : 0, playing: state.media && state.playing }, latency);
+  }
+
+  /** Each listening phone gets the sound of what plays now. */
+  syncSound() {
+    const source = this.soundSource();
+    for (const listener of this.listeners.values()) {
+      if (listener.source === source) continue;
+      listener.converter?.dispose();
+      listener.converter = source ? new Converter({ ...this.live, quality: 'sound', log: (event, fields) => this.log.write('media', `sound ${event}`, fields) }) : null;
+      listener.source = source;
+      this.tellSound(listener);
+    }
+  }
+
+  tellSound(listener) {
+    const c = listener.converter;
+    const stream = c ? { streamId: c.id, source: listener.source, segments: c.segments, segmentMs: 4000, durationMs: c.durationMs } : null;
+    this.send(listener.session, { type: 'sound', on: true, stream, why: null });
+    this.log.write('pc', 'sent sound', { stream: c?.id.slice(0, 8) ?? null });
+  }
+
+  endSound(key, why) {
+    const listener = this.listeners.get(key);
+    if (!listener) return;
+    this.listeners.delete(key);
+    listener.converter?.dispose();
+    if (why) this.send(listener.session, { type: 'sound', on: false, why });
+  }
+
+  /** stdin: seeks, pauses or plays the PC's player, as its own controls would. */
+  control(action, value) {
+    this.currentState();
+    if (!this.state.media) return false;
+    if (action === 'seek') this.state.positionMs = Math.max(0, Math.min(this.state.durationMs, value));
+    if (action === 'pause') this.state.playing = false;
+    if (action === 'play') this.state.playing = true;
+    this.since = Date.now();
+    this.broadcastState();
+    return true;
   }
 
   stopPlayer() {
@@ -778,6 +862,14 @@ export class StandinPc {
 
   async resolveResource(session, resource) {
     const parts = resource.split('/');
+    const listener = this.listeners.get(this.phoneOf(session));
+    if (parts[0] === 'stream' && parts.length === 3 && listener?.converter?.id === parts[1]) {
+      const index = Number(parts[2]);
+      if (!Number.isInteger(index) || index < 0 || index >= listener.converter.segments) throw new ReadError('gone', 'The PC has no such piece.', 'no-such-sound-piece');
+      const piece = await listener.converter.piece(index);
+      if (!piece) throw new ReadError('busy', 'That part of the stream is still being converted.');
+      return { length: piece.length, read: async (offset, count) => piece.subarray(offset, offset + count) };
+    }
     const live = this.converters.get(this.phoneOf(session));
     if (this.live && parts[0] === 'stream' && parts.length === 3) {
       const index = Number(parts[2]);

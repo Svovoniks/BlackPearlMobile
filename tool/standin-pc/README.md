@@ -55,6 +55,7 @@ Type on its stdin:
 | `phones`, `forget <id>` | lists paired phones; removes one (the start of its id is enough), closing its session |
 | `room` | joins or leaves a pretend room: `canControl` false, so all but volume, mute and fullscreen get `not-allowed` |
 | `stop` | stops the PC's player (`media: false`) |
+| `seek <seconds>`, `pause`, `play` | the PC's own controls, as its timeline and Play/Pause would move the player (for Sound on the phone) |
 | `state` | prints the state the phones get |
 | `server off`, `server on` | takes the room server down and back, to try the home-network socket |
 | `quit` | stops everything |
@@ -75,7 +76,7 @@ Type on its stdin:
 | `--name <text>` | Stand-in PC | the PC's name |
 | `--state <file>` | `.state/standin-pc.json` | host key, paired phones, resume points |
 | `--log <file>` | | also append every log line to this file |
-| `--features <list>` | `library,watch,mark-watched,queues,unwatched` | the welcome's features; `shuffle` and `tracks` also work (a `shuffle` field and command; made-up audio and subtitle tracks) |
+| `--features <list>` | `library,watch,mark-watched,queues,unwatched` | the welcome's features; `shuffle` and `tracks` also work (a `shuffle` field and command; made-up audio and subtitle tracks), and `sound` with `--convert` (below) |
 | `--loading-ms <n>` | 0 | library requests wait this long (as BlackPearl's window does while it reads its library); past 15 s they get `loading` |
 | `--lan-port <n>`, `--no-lan` | 47830 | the home-network socket's first port (it tries 9 more) |
 | `--lan-address <list>` | 10.0.2.2 | the addresses its `welcome` gives phones |
@@ -83,6 +84,19 @@ Type on its stdin:
 | `--log-reads` | off | one line per `media-v1` read and cancel, instead of a summary every 5 s |
 | `--high-water <bytes>` | 1048576 | `media-v1` frames wait while this much is buffered on the channel, until it drops to a quarter |
 | `--package <id>` | `io.github.svovoniks.blackpearlmobile` | the app the printed adb line opens the link in |
+
+## Sound on the phone
+
+With `sound` in `--features` and `--convert`, the stand-in plays the PC's part of "Sound on the phone": `listen` is
+answered and followed by a `sound` message, whose stream is the video's first audio track converted as BlackPearl does
+(AAC in 4-second MPEG-TS pieces, from the piece the phone asks for), and `clock` answers with the made-up player's
+position. Every entry plays the same file, so playing another one sends a new stream of the same sound. Start the app
+with `--sound-log=<file on the device>` (debug builds) to see how the phone keeps in step, and move the player with
+`seek`, `pause` and `play` on stdin.
+
+To try a slower link, set `STANDIN_LATENCY_MS` (added to each `media-v1` read and to each way of a `clock`) and
+`STANDIN_KBPS` (the rate `media-v1` reads are sent at; reads are answered one at a time) in the environment. The
+emulator's own network delay and speed settings don't reach the WebRTC link.
 
 ## The log
 
@@ -112,8 +126,9 @@ server and through the home-network socket. The video is `$STANDIN_VIDEO`, else 
 
 ## Not covered
 
-- Conversions without `--convert` or `--conversion` (`kind: "hls"`, `stream/<id>/<piece>` reads get `gone`), `listen`/`sound`/`clock` (Sound on the phone):
-  the stand-in offers neither, so the app never asks.
+- Conversions without `--convert` or `--conversion` (`kind: "hls"`, `stream/<id>/<piece>` reads get `gone`): the
+  stand-in doesn't offer them, so the app never asks. Sound on the phone needs `--convert` too, and has no rooms: the
+  `room` command doesn't take the sound back.
 - The room server's message rate limits; on the home-network socket, the per-address limit of 4 unproven connections
   and eviction, the 6-hour cap and the 256 KiB / 8 KiB size limits (only 8 connections, the 10 s greeting and the
   30 s proof deadline are enforced).

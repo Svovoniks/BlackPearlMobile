@@ -50,6 +50,14 @@ class SoundClock {
   bool? get playing => _samples.lastOrNull?.playing;
   String? get source => _samples.lastOrNull?.source;
 
+  /// When the question of the latest answer went, on the phone's steady clock.
+  int? get lastAskedMs => _samples.lastOrNull?.sentMs;
+
+  /// How many times the PC has moved to another place (a seek of more than a second, or another video), counting
+  /// from 0: what the sound was heading for is then no longer where the PC is.
+  int get jumps => _jumps;
+  int _jumps = 0;
+
   void add(ClockSample sample) {
     if (sample.roundTripMs < 0) return;
     final expected = positionAt(sample.receivedMs);
@@ -59,6 +67,7 @@ class SoundClock {
             sample.playing != last.playing ||
             expected == null ||
             (sample.positionAtReceipt - expected).abs() > 80 + sample.roundTripMs ~/ 2)) {
+      if (sample.source != last.source || expected == null || (sample.positionAtReceipt - expected).abs() > 1000) _jumps++;
       _samples.clear();
     }
     _samples.add(sample);
@@ -90,6 +99,15 @@ class SoundClock {
   if (settled) return (rate: 1.0, seek: false);
   final adjusted = (1.0 - errorMs / 4000).clamp(1.0 - PhoneSound.maxRateChange, 1.0 + PhoneSound.maxRateChange);
   return (rate: (adjusted * 1000).round() / 1000, seek: false);
+}
+
+// A seek (or opening the sound) the player hasn't yet played from: since when, whether it went to sound it had to get
+// from the PC (null for opening, which teaches the seek leads nothing), and the sound's position at the last look.
+class _Settling {
+  _Settling(this.at, {required this.far});
+  final int at;
+  final bool? far;
+  int? lastMs;
 }
 
 /// Plays the PC's sound on the phone while the PC shows the picture, for headphones on the couch (PHONE-REMOTE.md,
@@ -175,12 +193,34 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
   bool _askingClock = false;
   int _opening = 0;
   int _holdUntil = 0;
-  bool _afterSeek = false;
   double _rate = 1.0;
   int _lastClockAt = -1 << 40;
 
-  /// How far ahead of where the PC is a seek aims, for the time the seek takes; learned from each seek.
-  int _seekLeadMs = 250;
+  /// How far ahead of where the PC is a seek aims, for the time the seek takes; learned from each seek. A seek within
+  /// the sound the player already has takes a moment; one to a place it must first get from the PC takes as long as
+  /// that does, seconds on a slow link. Each is learned from its own kind.
+  int _nearLeadMs = 200;
+  int _farLeadMs = 600;
+
+  /// How long the last seek to sound the player didn't have took to play, from the seek: what going back to such a place
+  /// is expected to cost.
+  int _farSettleMs = 1500;
+
+  /// Where the sound the player has read since it last went to a new place starts, in milliseconds.
+  int _cachedFromMs = 0;
+
+  // Set by a seek (or opening the sound) until the player plays from where it went.
+  _Settling? _settling;
+
+  // The clock's jumps already followed.
+  int _jumpsSeen = 0;
+
+  // Paused, ahead of the picture, until it catches up (on the phone's steady clock); null when not waiting.
+  int? _resumeAt;
+
+  // Paused here and on the PC by an interruption at this time: quiet until a clock answer asked after it, which the PC
+  // sends after the pause before it, says what the PC does now.
+  int? _interruptedAt;
 
   SoundPhase _phase = SoundPhase.off;
   SoundPhase get phase => _phase;
@@ -423,7 +463,7 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
     if (opening != _opening || !_wanted) return;
     final player = _player ??= _newPlayer();
     final target = _clock.source == stream.id ? _clock.positionAt(_now()) : null;
-    final start = target == null ? 0 : max(0, target - settings.soundDelayMs + _seekLeadMs);
+    final start = target == null ? 0 : max(0, target - settings.soundDelayMs + _farLeadMs);
     _rate = 1.0;
     // Turned off (or another stream opened) while this waits on the player, which may be disposed by then: media_kit
     // throws an AssertionError for a disposed player's calls, so each step looks first.
@@ -441,8 +481,11 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
       if (current()) rethrow;
       return;
     }
-    // Opening waits for the PC to start converting, which a seek in the same sound doesn't: it teaches the lead nothing.
-    _afterSeek = false;
+    // Opening waits for the PC to start converting, which a seek in the same sound doesn't: it teaches the leads nothing.
+    _cachedFromMs = start;
+    _jumpsSeen = _clock.jumps;
+    _resumeAt = null;
+    _settling = _Settling(_now(), far: null);
     _holdUntil = _now() + 1200;
   }
 
@@ -496,6 +539,40 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
     await player.seek(Duration(milliseconds: max(0, toMs)));
   }
 
+  /// Sends the sound to [targetMs], where the picture is (less the sound delay), aimed ahead by the time the seek is
+  /// expected to take; then it settles, and plays from there, before the gap is looked at again.
+  Future<void> _seekTo(Player player, int targetMs, {int holdMs = 1200}) async {
+    final near = soundAlreadyRead(
+      targetMs: targetMs,
+      leadMs: _nearLeadMs,
+      cachedFromMs: _cachedFromMs,
+      bufferedToMs: player.state.buffer.inMilliseconds,
+    );
+    final to = max(0, targetMs + (near ? _nearLeadMs : _farLeadMs));
+    if (!near) _cachedFromMs = to;
+    _jumpsSeen = _clock.jumps;
+    _settling = _Settling(_now(), far: !near);
+    await _seek(player, to);
+    _holdUntil = _now() + holdMs;
+  }
+
+  /// Whether a seek to [targetMs] (aimed [leadMs] further) stays within the sound the player has read: from
+  /// [cachedFromMs], where it last went to a new place, to [bufferedToMs], how far it has read ahead (libmpv's
+  /// `demuxer-cache-time`), with half a second to spare.
+  @visibleForTesting
+  static bool soundAlreadyRead({required int targetMs, required int leadMs, required int cachedFromMs, required int bufferedToMs}) =>
+      targetMs >= cachedFromMs && targetMs + leadMs < bufferedToMs - 500;
+
+  /// Whether the sound, [errorMs] ahead of the picture, pauses until the picture catches up rather than seeking back:
+  /// when the place it would go back to ([targetMs]) is before the sound it has read (from [cachedFromMs]), so going
+  /// there means getting it from the PC again, which is expected to take [refetchMs], at least as long as the wait.
+  @visibleForTesting
+  static bool waitsForPicture({required int errorMs, required int targetMs, required int cachedFromMs, required int refetchMs}) =>
+      errorMs > 0 && targetMs < cachedFromMs && errorMs <= refetchMs;
+
+  /// How long a seek's sound may take to arrive before the player is sent there again.
+  static const waitForSoundMs = 15000;
+
   // Five times a second: follows the PC's play and pause, and closes any gap to its picture.
   Future<void> _tick() async {
     final player = _player, stream = _stream;
@@ -508,11 +585,55 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
       if (pc == null || _clock.source != stream.id) return;
       final target = pc - settings.soundDelayMs;
       if (_clock.playing == false) {
+        _settling = null;
+        _resumeAt = null;
         if (player.state.playing) await player.pause();
         final position = await _position(player);
-        if (position != null && (position - target).abs() > 150) await _seek(player, target);
+        if (position != null && (position - target).abs() > 150) {
+          // Outside the sound it has read, the player now reads it from here.
+          final read = soundAlreadyRead(
+            targetMs: target,
+            leadMs: 0,
+            cachedFromMs: _cachedFromMs,
+            bufferedToMs: player.state.buffer.inMilliseconds,
+          );
+          if (!read) _cachedFromMs = target;
+          await _seek(player, target);
+        }
         _errorMs = null;
+        _interruptedAt = null;
         _setPhase(SoundPhase.paused);
+        return;
+      }
+      final interrupted = _interruptedAt;
+      if (interrupted != null) {
+        // A question asked in the same millisecond may have gone before the pause.
+        if ((_clock.lastAskedMs ?? -1) <= interrupted) return;
+        // Asked after the pause, the PC still plays: it couldn't pause, or was played again since.
+        _interruptedAt = null;
+      }
+      // The PC went somewhere else (its timeline dragged again) while the sound was still getting to the last place:
+      // straight to the new one, rather than first waiting to arrive where the PC no longer is.
+      if (_clock.jumps != _jumpsSeen && (now < _holdUntil || _settling != null) && player.state.playing) {
+        debugLog?.call('pc=$pc target=$target moved on while settling: seek');
+        await _seekTo(player, target);
+        _setPhase(SoundPhase.loading);
+        return;
+      }
+      final resumeAt = _resumeAt;
+      if (resumeAt != null) {
+        if (_clock.jumps != _jumpsSeen) {
+          // The PC went elsewhere while this waited for it.
+          _resumeAt = null;
+          await _seekTo(player, target);
+          await player.play();
+        } else if (now >= resumeAt) {
+          _resumeAt = null;
+          await player.play();
+          _settling = _Settling(_now(), far: null);
+          _holdUntil = _now() + 600;
+        }
+        _setPhase(SoundPhase.loading);
         return;
       }
       // Just opened or seeked: it settles first.
@@ -521,10 +642,8 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
       if (player.state.completed && target >= stream.durationMs - 1000) return;
       if (!player.state.playing) {
         // Playing again with the PC: straight to where the picture is, rather than catching up from where it paused.
-        await _seek(player, target + _seekLeadMs);
+        await _seekTo(player, target, holdMs: 800);
         await player.play();
-        _afterSeek = true;
-        _holdUntil = _now() + 800;
         return;
       }
       if (player.state.buffering) {
@@ -533,21 +652,45 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
       }
       final position = await _position(player);
       if (position == null) return;
+      // After a seek the player says it is where it went before it has the sound to play there, which can take seconds
+      // on a slow link. Until it plays from there, the gap to the picture says nothing; seeking again would throw away
+      // the sound on its way and wait for it anew, and on a slow enough link the sound never played again.
+      final settling = _settling;
+      bool? learnFar;
+      if (settling != null) {
+        final started = settling.lastMs != null && position - settling.lastMs! >= 50;
+        if (!started && now - settling.at < waitForSoundMs) {
+          settling.lastMs = position;
+          _setPhase(SoundPhase.loading);
+          return;
+        }
+        _settling = null;
+        if (started) learnFar = settling.far;
+        if (started && settling.far == true) _farSettleMs = now - settling.at;
+      }
       final error = position - (target + (_now() - now));
       _errorMs = error;
-      // How long the seek took shows in where it landed; the next one aims that much further.
-      if (_afterSeek) {
-        _afterSeek = false;
-        if (error.abs() < 1500) _seekLeadMs = (_seekLeadMs - (error * 0.6).round()).clamp(0, 3000);
-      }
+      // How long the seek took shows in where it landed; the next one of its kind aims that much further. A seek to
+      // sound the player must get from the PC takes as long as the link and the PC's converter do, which each such seek
+      // measures afresh, so it follows the last one more closely.
+      if (learnFar == false && error.abs() < 3000) _nearLeadMs = (_nearLeadMs - (error * 0.6).round()).clamp(0, 3000);
+      if (learnFar == true && error.abs() < 10000) _farLeadMs = (_farLeadMs - (error * 0.8).round()).clamp(0, 10000);
       final correction = soundCorrection(error, _rate);
+      final waits =
+          correction.seek && waitsForPicture(errorMs: error, targetMs: target, cachedFromMs: _cachedFromMs, refetchMs: _farSettleMs);
       debugLog?.call(
-        'pc=$pc target=$target phone=$position error=$error rate=$_rate rtt=${_clock.roundTripMs} lead=$_seekLeadMs ${correction.seek ? 'seek' : 'rate=${correction.rate}'}',
+        'pc=$pc target=$target phone=$position error=$error rate=$_rate rtt=${_clock.roundTripMs} '
+        'lead=$_nearLeadMs/$_farLeadMs buffered=${player.state.buffer.inMilliseconds}${learnFar == null ? '' : ' started'} '
+        '${waits ? 'wait' : correction.seek ? 'seek' : 'rate=${correction.rate}'}',
       );
       if (correction.seek) {
-        await _seek(player, target + _seekLeadMs);
-        _afterSeek = true;
-        _holdUntil = _now() + 1200;
+        if (waits) {
+          await player.pause();
+          _resumeAt = _now() + error;
+          _jumpsSeen = _clock.jumps;
+        } else {
+          await _seekTo(player, target);
+        }
         _setPhase(SoundPhase.loading);
         return;
       }
@@ -591,8 +734,13 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
     if (!_wanted || !(link.state?.canControl ?? false)) return;
     link.command('pause');
     _pausedPc = why == Interruption.passing;
-    // Quiet now, not once the PC's next clock answer says it paused: the tick plays again only after this.
+    // Quiet now, not once the PC's next clock answer says it paused: the tick plays again only after an answer to a
+    // question asked after the pause (on a slow link, past any fixed wait), and not before this. A wait for the
+    // picture, or a seek settling, would otherwise play it again sooner.
     _holdUntil = _now() + 1500;
+    _interruptedAt = _now();
+    _resumeAt = null;
+    _settling = null;
     unawaited(_player?.pause());
     unawaited(_askClock());
   }

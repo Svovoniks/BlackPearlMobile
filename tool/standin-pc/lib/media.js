@@ -162,6 +162,9 @@ export class MediaServer {
     const source = await this.resolve(read.resource);
     const total = Math.max(0, Math.min(read.count, source.length - read.offset));
     const bytes = total > 0 ? await source.read(read.offset, total) : Buffer.alloc(0);
+    // A slower link, for trying the phone on one: STANDIN_LATENCY_MS per read, STANDIN_KBPS for the bytes.
+    const latency = Number(process.env.STANDIN_LATENCY_MS) || 0, kbps = Number(process.env.STANDIN_KBPS) || 0;
+    if (latency || kbps) await new Promise((r) => setTimeout(r, latency + (kbps ? (total * 8) / kbps : 0)));
     if (bytes.length !== total) throw new ReadError('failed', 'The PC couldn\'t read all of that.', 'short-read');
     let sent = 0;
     do {

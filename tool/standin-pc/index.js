@@ -179,6 +179,7 @@ const help = `Commands:
   forget <id>     remove a paired phone (its id or the start of it)
   room            join or leave a pretend room where the phone can't control playback
   stop            stop the PC's player (nothing playing)
+  seek <s>, pause, play   the PC's own controls (for Sound on the phone)
   state           print the state the phones get
   server off|on   take the room server down (phones then try the home-network socket) or bring it back
   quit            stop everything`;
@@ -208,6 +209,14 @@ input.on('line', (line) => {
     case 'stop':
       pc.stopPlayer();
       return;
+    case 'seek':
+    case 'pause':
+    case 'play': {
+      const ms = command === 'seek' ? Math.round(Number(argument) * 1000) : 0;
+      if (command === 'seek' && !Number.isFinite(ms)) console.log('seek <seconds>');
+      else if (!pc.control(command, ms)) console.log('Nothing is playing.');
+      return;
+    }
     case 'state':
       console.log(JSON.stringify(pc.currentState(), null, 2));
       return;
