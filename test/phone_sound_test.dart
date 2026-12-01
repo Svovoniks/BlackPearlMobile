@@ -199,7 +199,7 @@ void main() {
           t.sound.interrupt(Interruption.unplugged);
           for (var i = 0; i < 400; i++) {
             async.elapse(const Duration(milliseconds: 10));
-            expect(t.player.playing, isFalse, reason: 'unplugged ${delay} ms into the wait, it played ${i * 10} ms later');
+            expect(t.player.playing, isFalse, reason: 'unplugged $delay ms into the wait, it played ${i * 10} ms later');
           }
           expect(t.sound.phase, SoundPhase.paused);
           t.sound.dispose();
