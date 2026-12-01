@@ -5,6 +5,7 @@ import 'package:blackpearl_mobile/connection/remote_link.dart';
 import 'package:blackpearl_mobile/connection/transport.dart';
 import 'package:blackpearl_mobile/debug/preview.dart';
 import 'package:blackpearl_mobile/playback/media_proxy.dart';
+import 'package:blackpearl_mobile/playback/phone_audio.dart';
 import 'package:blackpearl_mobile/playback/phone_sound.dart';
 import 'package:blackpearl_mobile/protocol/library.dart';
 import 'package:blackpearl_mobile/protocol/remote_state.dart';
@@ -86,24 +87,40 @@ void main() {
       expect(PhoneSound.waitsForPicture(errorMs: -900, targetMs: 100000, cachedFromMs: 100900, refetchMs: 1600), isFalse);
     });
 
-    // The PC is at [pcMs] when the test starts and plays on; the sound of each new place takes [fetchMs] to arrive.
+    // The PC is at [pcMs] when the test starts and plays on (until the phone sends it `pause`, which takes [oneWayMs]
+    // to arrive, as each clock question and answer does); the sound of each new place takes [fetchMs] to arrive.
     ({PhoneSound sound, _SoundPlayer player, void Function(int ms) seekPc, int Function() pcAt}) start(
       FakeAsync async, {
       required int pcMs,
       required int fetchMs,
+      int oneWayMs = 0,
     }) {
       int now() => async.elapsed.inMilliseconds;
-      var pcFrom = pcMs, pcSince = 0;
-      int pcAt() => pcFrom + now() - pcSince;
-      final link = FakeRemoteLink(
+      var pcFrom = pcMs, pcSince = 0, pcPlaying = true;
+      int pcAt() => pcPlaying ? pcFrom + now() - pcSince : pcFrom;
+      final link = _Pc(
         pcName: 'Den',
         status: const LinkStatus(LinkPhase.connected, path: NetworkPath.home),
         state: sampleState,
       )..offered = const {'sound'};
-      link.answer = (type, fields) async => {
-        'type': type,
-        if (type == 'clock') ...{'positionMs': pcAt(), 'playing': true, 'source': 'film'},
+      // A command reaches the PC as a question sent at the same moment would: in order, [oneWayMs] later.
+      link.onCommand = (action) {
+        if (action != 'pause') return;
+        Timer(Duration(milliseconds: oneWayMs), () {
+          pcFrom = pcAt();
+          pcPlaying = false;
+        });
       };
+      link.answer = (type, fields) async {
+        if (oneWayMs > 0) await Future<void>.delayed(Duration(milliseconds: oneWayMs));
+        final answer = {
+          'type': type,
+          if (type == 'clock') ...{'positionMs': pcAt(), 'playing': pcPlaying, 'source': 'film'},
+        };
+        if (oneWayMs > 0) await Future<void>.delayed(Duration(milliseconds: oneWayMs));
+        return answer;
+      };
+      link.ignoreCommands = true;
       final player = _SoundPlayer(now, fetchMs: fetchMs);
       final sound = PhoneSound(
         link: link,
@@ -143,6 +160,52 @@ void main() {
         t.sound.dispose();
         async.flushMicrotasks();
       });
+    });
+
+    test('landing ahead of the picture after a slow seek, it waits for the picture rather than fetch that sound again', () {
+      fakeAsync((async) {
+        final t = start(async, pcMs: 100000, fetchMs: 4000, oneWayMs: 300);
+        async.elapse(const Duration(seconds: 25));
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs), reason: 'in step before the seek');
+        // The link got quicker: a seek aimed for a 4 s fetch lands ahead.
+        t.player.fetchMs = 2500;
+        t.player.pauses = 0;
+        final before = t.player.seeks.length;
+        t.seekPc(900000);
+        async.elapse(const Duration(seconds: 12));
+        expect(t.player.pauses, greaterThan(0), reason: 'it paused for the picture to catch up');
+        expect(t.player.seeks.length - before, 1, reason: 'no seek back to sound it would have to get again');
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs));
+        t.sound.dispose();
+        async.flushMicrotasks();
+      });
+    });
+
+    test('headphones unplugged while it waits for the picture keep it quiet until the PC has paused', () {
+      // At any moment of the wait, the end of it included.
+      for (var delay = 0; delay <= 2400; delay += 200) {
+        fakeAsync((async) {
+          final t = start(async, pcMs: 100000, fetchMs: 4000, oneWayMs: 300);
+          async.elapse(const Duration(seconds: 25));
+          t.player.fetchMs = 2500;
+          t.player.pauses = 0;
+          t.seekPc(900000);
+          // Into the wait: the sound has landed ahead and paused.
+          for (var i = 0; i < 1000 && (t.player.pauses == 0 || t.player.playing); i++) {
+            async.elapse(const Duration(milliseconds: 10));
+          }
+          expect(t.player.playing, isFalse, reason: 'waiting for the picture');
+          async.elapse(Duration(milliseconds: delay));
+          t.sound.interrupt(Interruption.unplugged);
+          for (var i = 0; i < 400; i++) {
+            async.elapse(const Duration(milliseconds: 10));
+            expect(t.player.playing, isFalse, reason: 'unplugged ${delay} ms into the wait, it played ${i * 10} ms later');
+          }
+          expect(t.sound.phase, SoundPhase.paused);
+          t.sound.dispose();
+          async.flushMicrotasks();
+        });
+      }
     });
 
     test('the PC moving again while the sound is on its way goes straight to the new place', () {
@@ -442,6 +505,19 @@ void main() {
   });
 }
 
+// The PC, telling the test about each command it is sent.
+class _Pc extends FakeRemoteLink {
+  _Pc({required super.pcName, required super.status, super.state});
+
+  void Function(String action)? onCommand;
+
+  @override
+  void command(String action, [Object? value]) {
+    super.command(action, value);
+    onCommand?.call(action);
+  }
+}
+
 // A media proxy that serves nothing: the fake player reads nothing from it.
 class _NoProxy extends MediaProxy {
   _NoProxy() : super(reader: () => null);
@@ -462,7 +538,8 @@ class _SoundPlayer extends Fake implements Player {
   _SoundPlayer(this.now, {required this.fetchMs});
 
   final int Function() now;
-  final int fetchMs;
+  int fetchMs;
+  int pauses = 0;
   final List<int> seeks = [];
   bool playing = false;
   // Playing, it is at [_from] until [_since], then plays on from there; paused, it stays at [_from].
@@ -503,6 +580,7 @@ class _SoundPlayer extends Fake implements Player {
 
   @override
   Future<void> pause({bool synchronized = true}) async {
+    pauses++;
     _from = positionMs;
     playing = false;
   }

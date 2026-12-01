@@ -50,6 +50,9 @@ class SoundClock {
   bool? get playing => _samples.lastOrNull?.playing;
   String? get source => _samples.lastOrNull?.source;
 
+  /// When the question of the latest answer went, on the phone's steady clock.
+  int? get lastAskedMs => _samples.lastOrNull?.sentMs;
+
   /// How many times the PC has moved to another place (a seek of more than a second, or another video), counting
   /// from 0: what the sound was heading for is then no longer where the PC is.
   int get jumps => _jumps;
@@ -214,6 +217,10 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
 
   // Paused, ahead of the picture, until it catches up (on the phone's steady clock); null when not waiting.
   int? _resumeAt;
+
+  // Paused here and on the PC by an interruption at this time: quiet until a clock answer asked after it, which the PC
+  // sends after the pause before it, says what the PC does now.
+  int? _interruptedAt;
 
   SoundPhase _phase = SoundPhase.off;
   SoundPhase get phase => _phase;
@@ -582,10 +589,28 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
         _resumeAt = null;
         if (player.state.playing) await player.pause();
         final position = await _position(player);
-        if (position != null && (position - target).abs() > 150) await _seek(player, target);
+        if (position != null && (position - target).abs() > 150) {
+          // Outside the sound it has read, the player now reads it from here.
+          final read = soundAlreadyRead(
+            targetMs: target,
+            leadMs: 0,
+            cachedFromMs: _cachedFromMs,
+            bufferedToMs: player.state.buffer.inMilliseconds,
+          );
+          if (!read) _cachedFromMs = target;
+          await _seek(player, target);
+        }
         _errorMs = null;
+        _interruptedAt = null;
         _setPhase(SoundPhase.paused);
         return;
+      }
+      final interrupted = _interruptedAt;
+      if (interrupted != null) {
+        // A question asked in the same millisecond may have gone before the pause.
+        if ((_clock.lastAskedMs ?? -1) <= interrupted) return;
+        // Asked after the pause, the PC still plays: it couldn't pause, or was played again since.
+        _interruptedAt = null;
       }
       // The PC went somewhere else (its timeline dragged again) while the sound was still getting to the last place:
       // straight to the new one, rather than first waiting to arrive where the PC no longer is.
@@ -709,8 +734,13 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
     if (!_wanted || !(link.state?.canControl ?? false)) return;
     link.command('pause');
     _pausedPc = why == Interruption.passing;
-    // Quiet now, not once the PC's next clock answer says it paused: the tick plays again only after this.
+    // Quiet now, not once the PC's next clock answer says it paused: the tick plays again only after an answer to a
+    // question asked after the pause (on a slow link, past any fixed wait), and not before this. A wait for the
+    // picture, or a seek settling, would otherwise play it again sooner.
     _holdUntil = _now() + 1500;
+    _interruptedAt = _now();
+    _resumeAt = null;
+    _settling = null;
     unawaited(_player?.pause());
     unawaited(_askClock());
   }
