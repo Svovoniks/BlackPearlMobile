@@ -295,6 +295,114 @@ void main() {
       playback.dispose();
     });
 
+    bool buttons(WidgetTester tester) => tester.widget<MiniPlayer>(window).buttons;
+
+    testWidgets('the window\'s buttons go 3 seconds after the last touch while the video plays; a tap brings them back', (tester) async {
+      await pumpApp(tester);
+      final video = _Player();
+      await watch(tester, 'a', video);
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      expect(buttons(tester), isTrue);
+      await tester.pump(const Duration(milliseconds: 2000));
+      expect(buttons(tester), isTrue);
+      await tester.pump(const Duration(milliseconds: 1000));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(buttons(tester), isFalse);
+
+      // Gone, they take no touches: a tap where Pause was, or ✕, brings them back, and nothing else.
+      await tester.tapAt(tester.getCenter(window));
+      await settle(tester);
+      expect(buttons(tester), isTrue);
+      expect(video.playing, isTrue);
+      expect(player, findsNothing);
+      await tester.pump(const Duration(milliseconds: 3000));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(buttons(tester), isFalse);
+      await tester.tapAt(tester.getRect(window).topRight + const Offset(-20, 20));
+      await settle(tester);
+      expect(buttons(tester), isTrue);
+      expect(window, findsOneWidget);
+      expect(told(), isNot(contains('stream-stop')));
+
+      // Back, Pause pauses, and paused they stay.
+      await tester.tapAt(tester.getCenter(window));
+      await settle(tester);
+      expect(video.playing, isFalse);
+      await tester.pump(const Duration(seconds: 10));
+      expect(buttons(tester), isTrue);
+      // Playing again, they go after a while.
+      await tester.tapAt(tester.getCenter(window));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(video.playing, isTrue);
+      await tester.pump(const Duration(milliseconds: 3000));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(buttons(tester), isFalse);
+
+      // A tap for the buttons, and one beside them for the player.
+      await tester.tapAt(tester.getTopLeft(window) + const Offset(16, 50));
+      await settle(tester);
+      expect(buttons(tester), isTrue);
+      expect(player, findsNothing);
+      await tester.tapAt(tester.getTopLeft(window) + const Offset(16, 50));
+      await settle(tester);
+      expect(player, findsOneWidget);
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
+    testWidgets('the window\'s buttons stay while a finger is on it, and come back when the video is paused elsewhere', (tester) async {
+      await pumpApp(tester);
+      final video = _Player();
+      await watch(tester, 'a', video);
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      // Held and moved for longer than they would take to go.
+      final finger = await tester.startGesture(tester.getTopLeft(window) + const Offset(16, 50));
+      for (var i = 0; i < 20; i++) {
+        await finger.moveBy(const Offset(0, -6));
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      expect(buttons(tester), isTrue);
+      await finger.up();
+      await tester.pump(const Duration(milliseconds: 2500));
+      expect(buttons(tester), isTrue);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(buttons(tester), isFalse);
+
+      // Moved without them, it stays without them.
+      await tester.dragFrom(tester.getCenter(window), const Offset(0, 80));
+      await settle(tester);
+      expect(buttons(tester), isFalse);
+      expect(video.playing, isTrue);
+
+      // Paused from elsewhere (the PC's sound taking over, headphones unplugged), Play shows.
+      await video.pause();
+      await settle(tester);
+      expect(buttons(tester), isTrue);
+      await tester.pump(const Duration(seconds: 10));
+      expect(buttons(tester), isTrue);
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
+    testWidgets('with a screen reader, the window\'s buttons stay', (tester) async {
+      tester.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(accessibleNavigation: true);
+      addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      await pumpApp(tester);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 10));
+      expect(buttons(tester), isTrue);
+      unawaited(host.close());
+      await settle(tester);
+      playback.dispose();
+    });
+
     testWidgets('thrown, the window flies on from where it was let go into the corner it was thrown at, on the screen', (tester) async {
       await pumpApp(tester);
       await watch(tester, 'a', _Player());
@@ -666,14 +774,21 @@ void main() {
 
 /// A player that plays nothing: the host and the player screen see it playing or paused.
 class _Player extends Fake implements Player {
-  bool playing = true;
+  bool _playing = true;
+  final _played = StreamController<bool>.broadcast();
+
+  bool get playing => _playing;
+  set playing(bool value) {
+    _playing = value;
+    _played.add(value);
+  }
 
   @override
   PlayerState get state => PlayerState(playing: playing, duration: const Duration(minutes: 20));
 
   @override
   late final PlayerStream stream = PlayerStream(
-    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), _played.stream, const Stream.empty(), const Stream.empty(), const Stream.empty(),
     const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
     const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
     const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
