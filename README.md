@@ -78,8 +78,9 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   shrinks the player into the small window, and a swipe up in full screen opens Up next. A pinch zooms the picture to fill the screen and back, and holding a finger on it plays
   at twice the speed until it lifts.
 - **The small window.** A swipe down on the player, its ⌄ button or Back shrinks it into a small window at a side of
-  the app, and the video plays on while the Library, Search and the rest are used. A tap opens the player again,
-  Play/Pause and ✕ are on the window. As Android's picture in picture does, it moves with a finger and, let go, flies
+  the app, and the video plays on while the Library, Search and the rest are used. Play/Pause and ✕ are on the window, and a
+  tap beside them opens the player again. As the player's controls, they fade 3 seconds after the last touch while
+  the video plays, leaving the picture alone; a tap brings them back, and paused they stay. As Android's picture in picture does, it moves with a finger and, let go, flies
   on as fast as it was thrown to a side, at the height it was dropped or thrown to, staying on the screen. It keeps
   the side it was on unless it is left well past the middle or thrown sideways, so a flick up or down doesn't take it
   across. Dropped on the ✕ that shows at the bottom while it moves (the finger on the ✕ itself pulls it in), it closes

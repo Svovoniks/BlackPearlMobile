@@ -138,6 +138,11 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   (SpringSimulation, SpringSimulation)? _flight;
   late final Ticker _flier = createTicker(_fly);
 
+  // The window's buttons (Play/Pause and ✕), as the player's controls: there when it appears and after a tap, gone
+  // 3 seconds after the last touch while the video plays (see _hideButtonsLater).
+  bool _buttons = true;
+  Timer? _buttonsOff;
+
   // The system bars' room, as last seen with the bars showing: the full-screen player hides them, and still needs to know
   // where the small window will be.
   EdgeInsets _bars = EdgeInsets.zero;
@@ -351,7 +356,10 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   // ---- The small window ----
 
   void _enterMini(_Session session) {
-    setState(() => _mini = true);
+    setState(() {
+      _mini = true;
+      _buttons = true;
+    });
     session.playback.addListener(_playbackChanged);
     session.playback.notice.addListener(_notice);
     _follow(session.playback.player);
@@ -361,9 +369,12 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     pip.onReady = _syncPip;
     pip.active.addListener(_pipChanged);
     _syncPip();
+    _hideButtonsLater();
   }
 
   void _leaveMini() {
+    _buttonsOff?.cancel();
+    _buttonsOff = null;
     // A throw still flying, or a move or a pinch under way, ends with the window.
     _land();
     _dragged = null;
@@ -396,7 +407,12 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
     }
 
     _subscriptions
-      ..add(player.stream.playing.listen(sync))
+      ..add(
+        player.stream.playing.listen((_) {
+          _playingChanged();
+          sync(null);
+        }),
+      )
       ..add(player.stream.width.listen(sync))
       ..add(player.stream.height.listen(sync))
       ..add(player.stream.tracks.listen(sync));
@@ -410,9 +426,46 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
       unawaited(close());
       return;
     }
-    if (!identical(session.playback.player, _player)) _follow(session.playback.player);
+    if (!identical(session.playback.player, _player)) {
+      _follow(session.playback.player);
+      _playingChanged();
+    }
     _syncPip();
     _rebuild();
+  }
+
+  // ---- The window's buttons ----
+
+  bool get _playing => _session?.playback.player?.state.playing ?? false;
+
+  // Gone 3 seconds after the last touch, as the player's controls go. They stay while the video is paused, or still
+  // opening, and for a screen reader, which couldn't find them again.
+  void _hideButtonsLater() {
+    _buttonsOff?.cancel();
+    _buttonsOff = null;
+    if (!_mini || !_buttons || !_playing) return;
+    _buttonsOff = Timer(const Duration(seconds: 3), () {
+      _buttonsOff = null;
+      // With a finger on the window they stay: its lifting counts the 3 seconds again (see _fingerUp).
+      if (!mounted || !_mini || !_playing || _fingers > 0 || MediaQuery.accessibleNavigationOf(context)) return;
+      setState(() => _buttons = false);
+    });
+  }
+
+  // Paused, the buttons stay, and come back if they were gone; playing again, they go after a while.
+  void _playingChanged() {
+    if (!mounted || !_mini) return;
+    if (_playing) return _hideButtonsLater();
+    _buttonsOff?.cancel();
+    _buttonsOff = null;
+    if (!_buttons) setState(() => _buttons = true);
+  }
+
+  // A tap brings the buttons back; with them there, it opens the player.
+  void _tapped() {
+    if (_buttons) return expand();
+    setState(() => _buttons = true);
+    _hideButtonsLater();
   }
 
   void _notice() {
@@ -623,6 +676,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   void _fingerUp() {
     _fingers = math.max(0, _fingers - 1);
     if (_fingers > 0) return;
+    _hideButtonsLater();
     scheduleMicrotask(() {
       if (!mounted || _fingers > 0) return;
       if (_dragged != null) return _settleMove(Offset.zero);
@@ -713,13 +767,14 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
                     onPointerUp: (_) => _fingerUp(),
                     onPointerCancel: (_) => _fingerUp(),
                     child: GestureDetector(
-                      onTap: expand,
+                      onTap: _tapped,
                       onScaleStart: _moveStart,
                       onScaleUpdate: _moveUpdate,
                       onScaleEnd: _moveEnd,
                       child: MiniPlayer(
                         playback: session.playback,
                         controller: controller,
+                        buttons: _buttons,
                         onPlayPause: _playOrPause,
                         onClose: () => unawaited(close()),
                       ),
@@ -832,11 +887,20 @@ Rect miniKeptOnScreen(Rect rect, Size screen, EdgeInsets bars) {
   return Offset(left, top) & rect.size;
 }
 
-/// The small window: the video with Play/Pause, ✕ to close it, and how far it got along the bottom.
+/// The small window: the video with how far it got along the bottom and, while its [buttons] show, Play/Pause and ✕ to
+/// close it. Without them it is the picture alone, and a touch where they were is a touch on the window.
 class MiniPlayer extends StatelessWidget {
-  const MiniPlayer({super.key, required this.playback, required this.controller, required this.onPlayPause, required this.onClose});
+  const MiniPlayer({
+    super.key,
+    required this.playback,
+    required this.controller,
+    this.buttons = true,
+    required this.onPlayPause,
+    required this.onClose,
+  });
   final PhonePlayback playback;
   final VideoController? controller;
+  final bool buttons;
   final VoidCallback onPlayPause;
   final VoidCallback onClose;
 
@@ -847,7 +911,7 @@ class MiniPlayer extends StatelessWidget {
     final title = playback.stream?.title ?? 'Opening…';
     return Semantics(
       container: true,
-      label: '$title. Tap to open the player',
+      label: buttons ? '$title. Tap to open the player' : '$title. Tap for Play/Pause and Close',
       child: Material(
         color: Colors.black,
         elevation: 10,
@@ -865,21 +929,38 @@ class MiniPlayer extends StatelessWidget {
               const Center(
                 child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(color: Palette.accent, strokeWidth: 2.2)),
               ),
-            const IgnorePointer(child: ColoredBox(color: Color(0x29000000))),
-            if (player != null)
-              Center(
-                child: StreamBuilder<bool>(
-                  stream: player.stream.playing,
-                  initialData: player.state.playing,
-                  builder: (context, playing) => _RoundButton(
-                    icon: playing.data == true ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                    label: playing.data == true ? 'Pause' : 'Play',
-                    size: 40,
-                    onTap: onPlayPause,
-                  ),
+            // The buttons, and the shade under them, fade together; gone, they take no touches and aren't read out.
+            IgnorePointer(
+              ignoring: !buttons,
+              child: AnimatedOpacity(
+                opacity: buttons ? 1 : 0,
+                duration: const Duration(milliseconds: 200),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    const IgnorePointer(child: ColoredBox(color: Color(0x29000000))),
+                    if (player != null)
+                      Center(
+                        child: StreamBuilder<bool>(
+                          stream: player.stream.playing,
+                          initialData: player.state.playing,
+                          builder: (context, playing) => _RoundButton(
+                            icon: playing.data == true ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                            label: playing.data == true ? 'Pause' : 'Play',
+                            size: 40,
+                            onTap: onPlayPause,
+                          ),
+                        ),
+                      ),
+                    Positioned(
+                      top: 0,
+                      right: 0,
+                      child: _RoundButton(icon: Icons.close_rounded, label: 'Close the video', size: 30, onTap: onClose),
+                    ),
+                  ],
                 ),
               ),
-            Positioned(top: 0, right: 0, child: _RoundButton(icon: Icons.close_rounded, label: 'Close the video', size: 30, onTap: onClose)),
+            ),
             if (player != null)
               Positioned(
                 left: 0,
