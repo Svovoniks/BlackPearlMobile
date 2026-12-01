@@ -1,15 +1,20 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:blackpearl_mobile/connection/remote_link.dart';
 import 'package:blackpearl_mobile/connection/transport.dart';
 import 'package:blackpearl_mobile/debug/preview.dart';
+import 'package:blackpearl_mobile/playback/media_proxy.dart';
 import 'package:blackpearl_mobile/playback/phone_sound.dart';
+import 'package:blackpearl_mobile/protocol/library.dart';
 import 'package:blackpearl_mobile/protocol/remote_state.dart';
 import 'package:blackpearl_mobile/storage/app_settings.dart';
 import 'package:blackpearl_mobile/ui/remote_screen.dart';
 import 'package:blackpearl_mobile/ui/theme.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:media_kit/media_kit.dart';
 
 ClockSample sample(int sent, int received, int position, {bool playing = true, String source = 'film'}) =>
     ClockSample(sentMs: sent, receivedMs: received, positionMs: position, playing: playing, source: source);
@@ -43,6 +48,132 @@ void main() {
       clock.add(sample(0, 10, 1005));
       clock.add(sample(1000, 1400, 2200));
       expect(clock.positionAt(2000), 3000);
+    });
+  });
+
+  group('the PC moving elsewhere', () {
+    test('counts seeks of more than a second and other videos, not small corrections or a pause', () {
+      final clock = SoundClock();
+      clock.add(sample(0, 20, 5010));
+      clock.add(sample(1000, 1020, 6200));
+      expect(clock.jumps, 0, reason: 'a better guess at the same place is no seek');
+      clock.add(sample(2000, 2020, 60000));
+      expect(clock.jumps, 1);
+      clock.add(sample(3000, 3020, 61000, playing: false));
+      expect(clock.jumps, 1, reason: 'pausing where it is goes nowhere');
+      clock.add(sample(4000, 4020, 0, source: 'next'));
+      expect(clock.jumps, 2);
+    });
+  });
+
+  group('after a seek', () {
+    test('a seek stays within the sound the player has only between where it last went and what it read ahead', () {
+      expect(PhoneSound.soundAlreadyRead(targetMs: 12000, leadMs: 200, cachedFromMs: 10000, bufferedToMs: 40000), isTrue);
+      expect(PhoneSound.soundAlreadyRead(targetMs: 9000, leadMs: 200, cachedFromMs: 10000, bufferedToMs: 40000), isFalse);
+      expect(PhoneSound.soundAlreadyRead(targetMs: 39500, leadMs: 200, cachedFromMs: 10000, bufferedToMs: 40000), isFalse);
+      expect(PhoneSound.soundAlreadyRead(targetMs: 12000, leadMs: 200, cachedFromMs: 10000, bufferedToMs: 0), isFalse);
+    });
+
+    test('ahead of the picture, it waits rather than go back for sound it would have to get again, when that is quicker', () {
+      // Landed 900 ms past the picture after a seek that took 1.6 s to play.
+      expect(PhoneSound.waitsForPicture(errorMs: 900, targetMs: 100000, cachedFromMs: 100900, refetchMs: 1600), isTrue);
+      expect(PhoneSound.waitsForPicture(errorMs: 5000, targetMs: 100000, cachedFromMs: 105000, refetchMs: 1600), isFalse);
+      expect(
+        PhoneSound.waitsForPicture(errorMs: 900, targetMs: 100000, cachedFromMs: 90000, refetchMs: 1600),
+        isFalse,
+        reason: 'sound it has is a seek away',
+      );
+      expect(PhoneSound.waitsForPicture(errorMs: -900, targetMs: 100000, cachedFromMs: 100900, refetchMs: 1600), isFalse);
+    });
+
+    // The PC is at [pcMs] when the test starts and plays on; the sound of each new place takes [fetchMs] to arrive.
+    ({PhoneSound sound, _SoundPlayer player, void Function(int ms) seekPc, int Function() pcAt}) start(
+      FakeAsync async, {
+      required int pcMs,
+      required int fetchMs,
+    }) {
+      int now() => async.elapsed.inMilliseconds;
+      var pcFrom = pcMs, pcSince = 0;
+      int pcAt() => pcFrom + now() - pcSince;
+      final link = FakeRemoteLink(
+        pcName: 'Den',
+        status: const LinkStatus(LinkPhase.connected, path: NetworkPath.home),
+        state: sampleState,
+      )..offered = const {'sound'};
+      link.answer = (type, fields) async => {
+        'type': type,
+        if (type == 'clock') ...{'positionMs': pcAt(), 'playing': true, 'source': 'film'},
+      };
+      final player = _SoundPlayer(now, fetchMs: fetchMs);
+      final sound = PhoneSound(
+        link: link,
+        settings: AppSettings(MemorySettingsStore()),
+        proxy: _NoProxy(),
+        createPlayer: () => player,
+        now: now,
+      );
+      unawaited(sound.turnOn());
+      async.flushMicrotasks();
+      link.push({
+        'type': 'sound',
+        'on': true,
+        'stream': {'streamId': 'a' * 32, 'source': 'film', 'segments': 1000, 'segmentMs': 4000, 'durationMs': 4000000},
+        'why': null,
+      });
+      void seekPc(int ms) {
+        pcFrom = ms;
+        pcSince = now();
+      }
+
+      return (sound: sound, player: player, seekPc: seekPc, pcAt: pcAt);
+    }
+
+    test('on a slow link it waits for the sound to arrive instead of seeking again and again, and plays in step', () {
+      fakeAsync((async) {
+        final t = start(async, pcMs: 100000, fetchMs: 1600);
+        async.elapse(const Duration(seconds: 12));
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs), reason: 'in step before the seek');
+        // The PC's timeline is dragged far ahead: the sound of that place takes 1.6 s to come, longer than a seek settles.
+        final before = t.player.seeks.length;
+        t.seekPc(900000);
+        async.elapse(const Duration(seconds: 12));
+        expect(t.player.seeks.length - before, lessThanOrEqualTo(3), reason: 'each seek threw away the sound on its way');
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs));
+        expect(t.sound.phase, SoundPhase.playing);
+        t.sound.dispose();
+        async.flushMicrotasks();
+      });
+    });
+
+    test('the PC moving again while the sound is on its way goes straight to the new place', () {
+      fakeAsync((async) {
+        final t = start(async, pcMs: 100000, fetchMs: 4000);
+        async.elapse(const Duration(seconds: 15));
+        t.seekPc(500000);
+        async.elapse(const Duration(milliseconds: 1500));
+        // Dragged again before the sound of 500 s arrived.
+        t.seekPc(1200000);
+        async.elapse(const Duration(milliseconds: 1500));
+        expect(t.player.seeks.last, greaterThan(1200000), reason: 'it went to the new place without waiting for the old one');
+        async.elapse(const Duration(seconds: 15));
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs));
+        t.sound.dispose();
+        async.flushMicrotasks();
+      });
+    });
+
+    test('on a fast link a seek to sound it must get still lands in step at once', () {
+      fakeAsync((async) {
+        final t = start(async, pcMs: 100000, fetchMs: 300);
+        async.elapse(const Duration(seconds: 8));
+        final before = t.player.seeks.length;
+        t.seekPc(700000);
+        async.elapse(const Duration(seconds: 6));
+        expect(t.player.seeks.length - before, lessThanOrEqualTo(2));
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs));
+        t.sound.dispose();
+        async.flushMicrotasks();
+      });
     });
   });
 
@@ -309,4 +440,95 @@ void main() {
       expect(find.bySemanticsLabel(RegExp('^Sound, On a phone')), findsOneWidget);
     });
   });
+}
+
+// A media proxy that serves nothing: the fake player reads nothing from it.
+class _NoProxy extends MediaProxy {
+  _NoProxy() : super(reader: () => null);
+
+  @override
+  Future<Uri> open(StreamInfo stream) async => Uri.parse('http://127.0.0.1:1/v/sound/index.m3u8');
+
+  @override
+  void close(Uri address) {}
+
+  @override
+  Future<void> dispose() async {}
+}
+
+// libmpv playing the PC's sound, as Sound on the phone sees it: after a seek (or opening) it says it is where it went at
+// once, but plays on from there only once that sound has come from the PC, [fetchMs] later.
+class _SoundPlayer extends Fake implements Player {
+  _SoundPlayer(this.now, {required this.fetchMs});
+
+  final int Function() now;
+  final int fetchMs;
+  final List<int> seeks = [];
+  bool playing = false;
+  // Playing, it is at [_from] until [_since], then plays on from there; paused, it stays at [_from].
+  int _from = 0;
+  int _since = 0;
+  double _rate = 1.0;
+
+  int get positionMs => playing ? _from + (max(0, now() - _since) * _rate).round() : _from;
+
+  @override
+  PlayerState get state => PlayerState(position: Duration(milliseconds: positionMs), playing: playing);
+
+  @override
+  late final PlayerStream stream = PlayerStream(
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+  );
+
+  @override
+  PlatformPlayer? get platform => null;
+
+  @override
+  Future<void> open(Playable playable, {bool play = true}) async {
+    _from = (playable as Media).start?.inMilliseconds ?? 0;
+    _since = now() + fetchMs;
+    playing = play;
+  }
+
+  @override
+  Future<void> seek(Duration position, {bool synchronized = true}) async {
+    seeks.add(position.inMilliseconds);
+    _from = position.inMilliseconds;
+    _since = now() + fetchMs;
+  }
+
+  @override
+  Future<void> pause({bool synchronized = true}) async {
+    _from = positionMs;
+    playing = false;
+  }
+
+  @override
+  Future<void> play({bool synchronized = true}) async {
+    if (playing) return;
+    _since = max(_since, now());
+    playing = true;
+  }
+
+  @override
+  Future<void> setRate(double rate, {bool synchronized = true}) async {
+    if (playing && now() > _since) {
+      _from = positionMs;
+      _since = now();
+    }
+    _rate = rate;
+  }
+
+  @override
+  Future<void> setVolume(double volume, {bool synchronized = true}) async {}
+
+  @override
+  Future<void> stop({bool open = false, bool synchronized = true}) async {}
+
+  @override
+  Future<void> dispose({bool synchronized = true}) async {}
 }

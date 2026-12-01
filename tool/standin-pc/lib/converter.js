@@ -40,8 +40,10 @@ const number = (value) => String(Math.round(value * 1e6) / 1e6);
 
 /** Cuts ffmpeg's transport stream into pieces, as BlackPearl's TransportSegmenter. */
 class Segmenter {
-  constructor(originSeconds) {
+  constructor(originSeconds, sound = false) {
     this.origin = originSeconds;
+    // Sound alone: every audio frame can start a piece.
+    this.sound = sound;
     this.carry = Buffer.alloc(0);
     this.tables = Buffer.alloc(188 * 2);
     this.association = false;
@@ -75,7 +77,7 @@ class Segmenter {
       const frame = Segmenter.frame(packet);
       if (frame) {
         const index = Math.floor(((frame.timestamp / 90000 - timestampOffset - this.origin) * 1000) / segmentMs + 0.0001);
-        if (frame.keyframe && (index > this.index || this.current === null)) {
+        if ((frame.keyframe || this.sound) && (index > this.index || this.current === null)) {
           if (this.current && this.current.length > 0) completed(this.index, Buffer.concat(this.current));
           this.index = Math.max(index, 0);
           this.current = [];
@@ -107,7 +109,7 @@ export class Converter {
    * @param {number} options.durationMs
    * @param {number} options.originSeconds where the video's timestamps start
    * @param {number} options.sourceHeight
-   * @param {string} options.quality `1080p`, `720p` or `480p`
+   * @param {string} options.quality `1080p`, `720p` or `480p`, or `sound` for the sound alone (Sound on the phone)
    * @param {string} options.encoder
    * @param {(event: string, fields?: object) => void} options.log
    */
@@ -116,8 +118,10 @@ export class Converter {
     this.path = path;
     this.durationMs = durationMs;
     this.origin = originSeconds;
-    this.height = Math.floor(Math.min(qualities[quality].height, sourceHeight || qualities[quality].height) / 2) * 2;
-    this.kbps = qualities[quality].kbps;
+    this.sound = quality === 'sound';
+    const shape = qualities[quality] ?? qualities['480p'];
+    this.height = Math.floor(Math.min(shape.height, sourceHeight || shape.height) / 2) * 2;
+    this.kbps = shape.kbps;
     this.quality = quality;
     this.encoder = encoder;
     this.log = log;
@@ -176,6 +180,12 @@ export class Converter {
     const seconds = segmentMs / 1000;
     const args = ['-hide_banner', '-nostdin', '-loglevel', 'error'];
     if (first > 0) args.push('-ss', number(first * seconds));
+    if (this.sound) {
+      // As StreamQuality.ConversionArguments with Sound: the first audio track alone, as AAC.
+      args.push('-copyts', '-i', this.path, '-map', '0:a:0', '-vn', '-sn', '-dn', '-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-ar', '48000');
+      args.push('-output_ts_offset', String(timestampOffset), '-muxdelay', '0', '-muxpreload', '0', '-mpegts_flags', '+resend_headers', '-flush_packets', '1', '-f', 'mpegts', 'pipe:1');
+      return args;
+    }
     const filter = `[0:v:0]scale=-2:${this.height}:flags=bicubic,scale=trunc(ih*dar/2+0.5)*2:ih:flags=bicubic,setsar=1,format=yuv420p[out]`;
     args.push('-copyts', '-i', this.path, '-filter_complex', filter, '-map', '[out]');
     args.push('-map', '0:a:0', '-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-ar', '48000', '-sn', '-dn');
@@ -190,7 +200,7 @@ export class Converter {
     this.stop();
     const started = Date.now();
     const process = spawn(this.ffmpeg, this.arguments(first), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    const segmenter = new Segmenter(this.origin);
+    const segmenter = new Segmenter(this.origin, this.sound);
     const run = {
       next: first,
       produced: 0,

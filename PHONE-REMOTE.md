@@ -472,8 +472,11 @@ The phone follows the picture by asking where the player is, about once a second
 The PC answers at once from the thread that received it, with the position of the picture on screen (libVLC's
 position less the 60 ms it runs ahead of its output), so the phone can take half the round trip as the answer's time on
 the way. `source` names the video, as `stream.source` does: an answer about another video means its sound is on the way.
-The phone plays a few percent faster or slower to close a small gap and seeks for one over 200 ms; its user can move
-the sound later or earlier for headphones that take their own time.
+The phone plays a few percent faster or slower to close a small gap and seeks for one over 200 ms; after a seek it
+waits for the sound of the new place to arrive and play before it looks at the gap again (unless the PC moves elsewhere
+meanwhile), and when it lands ahead of the picture with no sound of the place behind it, it pauses until the picture
+catches up rather than reading that sound again. Its user can move the sound later or earlier for headphones that take
+their own time.
 
 A phone that stops asking for 10 seconds (its link dropped included) is taken to be gone, and the PC plays its sound
 again. A phone that comes back asks with `listen` again. Joining or hosting a room gives the sound back to the PC
