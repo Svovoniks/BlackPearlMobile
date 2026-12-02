@@ -258,23 +258,38 @@ class RemoteConnection extends RemoteLink {
   MediaReader? get media => _status.isConnected && _mediaOpen && !(_media?.closed ?? true) ? _media : null;
 
   @override
-  Future<Map<String, dynamic>> ask(String type, Map<String, dynamic> fields, {Duration timeout = const Duration(seconds: 20)}) {
+  Future<Map<String, dynamic>> ask(
+    String type,
+    Map<String, dynamic> fields, {
+    Duration timeout = const Duration(seconds: 20),
+    bool polled = false,
+  }) {
     if (!_status.isConnected || _peer == null) return Future.error(const RemoteRequestException('offline', "The PC isn't connected."));
     final number = ++_requestNumber;
     final completer = Completer<Map<String, dynamic>>();
     _requests[number] = completer;
     _peer!.send(jsonEncode({...fields, 'type': type, 'request': number}));
-    return completer.future.whenComplete(_settled).timeout(timeout, onTimeout: () {
-      _requests.remove(number);
-      _settled();
-      // `type` is one of the protocol's request names, never anything about what was asked.
-      Trail.note('link', 'request timed out', {'request': type});
-      Trail.problem('link', 'request-timeout', {'request': type});
-      // The link may be gone though WebRTC still calls it connected: find out now rather than wait for the next ping.
-      _probeLink();
-      throw const RemoteRequestException('timeout', "The PC didn't answer. Try again.");
-    });
+    return completer.future
+        .whenComplete(() {
+          if (polled) _pollsUnanswered.remove(type);
+          _settled();
+        })
+        .timeout(timeout, onTimeout: () {
+          _requests.remove(number);
+          _settled();
+          // `type` is one of the protocol's request names, never anything about what was asked. A polled request writes
+          // one note for a run of unanswered ones, which would otherwise fill the log, and is not a problem: the next
+          // poll asks again. Its reports used up the half hour in which another request's timeout would be reported.
+          if (!polled || _pollsUnanswered.add(type)) Trail.note('link', 'request timed out', {'request': type});
+          if (!polled) Trail.problem('link', 'request-timeout', {'request': type});
+          // The link may be gone though WebRTC still calls it connected: find out now rather than wait for the next ping.
+          _probeLink();
+          throw const RemoteRequestException('timeout', "The PC didn't answer. Try again.");
+        });
   }
+
+  // The polled requests whose last ask went unanswered.
+  final Set<String> _pollsUnanswered = {};
 
   // Waiting for every asked request to be answered (or to fail).
   final List<Completer<void>> _quiet = [];

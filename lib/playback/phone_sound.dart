@@ -418,7 +418,7 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
     final sent = _now();
     _lastClockAt = sent;
     try {
-      final answer = await link.ask('clock', {}, timeout: const Duration(seconds: 3));
+      final answer = await link.ask('clock', {}, timeout: const Duration(seconds: 3), polled: true);
       final position = answer['positionMs'];
       if (position is! num) return;
       _clock.add(

@@ -107,9 +107,14 @@ class FakeRemoteLink extends RemoteLink {
   final List<(String, Map<String, dynamic>)> told = [];
 
   @override
-  Future<Map<String, dynamic>> ask(String type, Map<String, dynamic> fields, {Duration timeout = const Duration(seconds: 20)}) {
+  Future<Map<String, dynamic>> ask(
+    String type,
+    Map<String, dynamic> fields, {
+    Duration timeout = const Duration(seconds: 20),
+    bool polled = false,
+  }) {
     asked.add((type, fields));
-    return answer?.call(type, fields) ?? super.ask(type, fields, timeout: timeout);
+    return answer?.call(type, fields) ?? super.ask(type, fields, timeout: timeout, polled: polled);
   }
 
   @override
