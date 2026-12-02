@@ -84,9 +84,14 @@ abstract class RemoteLink extends ChangeNotifier {
   /// Reads video and picture bytes, while the link and its media channel are up.
   MediaReader? get media => null;
 
-  /// Sends a request and waits for the PC's answer with the same number (`page`, `stream`), or its `error`.
-  Future<Map<String, dynamic>> ask(String type, Map<String, dynamic> fields, {Duration timeout = const Duration(seconds: 20)}) =>
-      Future.error(const RemoteRequestException('offline', "The PC isn't connected."));
+  /// Sends a request and waits for the PC's answer with the same number (`page`, `stream`), or its `error`. A [polled]
+  /// request is asked again on a timer (`clock`): one that goes unanswered is not reported as a problem.
+  Future<Map<String, dynamic>> ask(
+    String type,
+    Map<String, dynamic> fields, {
+    Duration timeout = const Duration(seconds: 20),
+    bool polled = false,
+  }) => Future.error(const RemoteRequestException('offline', "The PC isn't connected."));
 
   /// Sends a message that needs no answer (`progress`, `stream-stop`).
   void tell(String type, Map<String, dynamic> fields) {}

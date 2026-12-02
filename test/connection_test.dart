@@ -1089,5 +1089,47 @@ void main() {
         h.connection.dispose();
       });
     });
+
+    test("polled requests that go unanswered are one note, not a problem, and keep other requests' reports", () {
+      fakeAsync((async) {
+        final h = Harness(pairedTarget, linkSilence: const Duration(minutes: 10));
+        h.connection.start();
+        async.flushMicrotasks();
+        h.socket.receive({'type': 'remote-welcome', 'data': '{"iceServers":[]}'});
+        h.socket.receive({'type': 'remote-online'});
+        async.flushMicrotasks();
+        h.pcSignal(secret, phoneId, h.socket.signals().first.session, 'sdp', jsonEncode({'type': 'answer', 'sdp': 'v=0'}));
+        async.flushMicrotasks();
+        h.peer.open();
+        h.peer.receive({'type': 'welcome', 'protocol': 1, 'pc': 'Living room'});
+        async.flushMicrotasks();
+        Future<void> clock() => h.connection
+            .ask('clock', const {}, timeout: const Duration(seconds: 3), polled: true)
+            .then((_) {}, onError: (Object _) {});
+        int clockNotes() => notes.where((n) => n.message == 'request timed out' && n.data!['request'] == 'clock').length;
+
+        for (var i = 0; i < 5; i++) {
+          unawaited(clock());
+          async.elapse(const Duration(seconds: 3, milliseconds: 100));
+        }
+        expect(clockNotes(), 1);
+        expect(problems(), isEmpty);
+
+        // Answered once, the next unanswered run is noted again.
+        unawaited(clock());
+        async.flushMicrotasks();
+        final asked = h.peer.sent.lastWhere((m) => m['type'] == 'clock');
+        h.peer.receive({'type': 'clock', 'request': asked['request'], 'positionMs': 1000, 'playing': true});
+        async.flushMicrotasks();
+        unawaited(clock());
+        async.elapse(const Duration(seconds: 3, milliseconds: 100));
+        expect(clockNotes(), 2);
+
+        unawaited(h.connection.ask('watch', const {'id': 'Night Signal'}).catchError((Object _) => <String, dynamic>{}));
+        async.elapse(const Duration(seconds: 20, milliseconds: 500));
+        expect(problems().single.data, {'request': 'watch'});
+        h.connection.dispose();
+      });
+    });
   });
 }
