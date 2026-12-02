@@ -169,6 +169,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _hideTimer?.cancel();
     _rippleTimer?.cancel();
     _tapWindow?.cancel();
+    _showSoon?.cancel();
     super.dispose();
   }
 
@@ -548,12 +549,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  // A tap shows or hides the controls at once: waiting to see whether it is the first of a double tap, as a detector
-  // listening for both does, made every tap answer a third of a second late. A second tap soon after on the same side
-  // is the double tap: it seeks, and puts the controls back as the first tap found them.
+  // A tap hides the controls at once. Showing them waits for the double tap window, so a double tap on the bare picture
+  // never brings the dock up; waiting on every tap, as a detector listening for both does, made hiding late as well. A
+  // second tap soon after on the same side is the double tap: it seeks, and puts the controls back as the first tap
+  // found them. While the seek counter shows, each further tap seeks again, on either side, as in YouTube's player.
   static const _doubleTapWindow = Duration(milliseconds: 300);
   Timer? _tapWindow;
   bool _tapForward = false;
+  // The controls about to show, unless the tap turns out to be a double tap's first.
+  Timer? _showSoon;
 
   // Whether the controls showed before the tap that may be a double tap's first; null when there is nothing to put back.
   bool? _shownBeforeTap;
@@ -561,12 +565,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _tapUp(TapUpDetails details) {
     final forward = details.localPosition.dx > MediaQuery.sizeOf(context).width / 2;
     final second = (_tapWindow?.isActive ?? false) && forward == _tapForward;
+    final seeking = _rippleSeconds != 0;
     _tapWindow?.cancel();
     _tapWindow = Timer(_doubleTapWindow, () {});
     _tapForward = forward;
-    if (!second) {
+    _showSoon?.cancel();
+    _showSoon = null;
+    if (!second && !seeking) {
       _shownBeforeTap = _menu == null ? _controlsShown : null;
-      _tapped();
+      if (_menu == null && !_controlsShown) {
+        _showSoon = Timer(_doubleTapWindow, () {
+          _showSoon = null;
+          if (mounted) _showControls();
+        });
+      } else {
+        _tapped();
+      }
       return;
     }
     final before = _shownBeforeTap;
@@ -679,6 +693,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   void _dragStarted() {
+    _showSoon?.cancel();
+    _showSoon = null;
     _dragDy = 0;
     _dragsAway = false;
     _dragAction = null;
@@ -878,6 +894,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _holdStarted(LongPressStartDetails _) {
     final player = _player;
     if (player == null || _switchingEpisode || !_playing || _leaving) return;
+    _showSoon?.cancel();
+    _showSoon = null;
     unawaited(HapticFeedback.selectionClick());
     setState(() => _fast = true);
     unawaited(player.setRate(2));
@@ -1811,39 +1829,75 @@ class _UpNextLiveState extends State<_UpNextLive> {
 }
 
 /// How far a double tap seeked, over the side it was tapped on.
-class _SeekRipple extends StatelessWidget {
+/// A double tap's seek over its side of the picture: an arrow that slides off toward that edge on every tap, over how far
+/// the taps in a row have gone, with nothing behind them.
+class _SeekRipple extends StatefulWidget {
   const _SeekRipple({required this.seconds});
   final int seconds;
 
   @override
+  State<_SeekRipple> createState() => _SeekRippleState();
+}
+
+class _SeekRippleState extends State<_SeekRipple> with SingleTickerProviderStateMixin {
+  late final AnimationController _slide = AnimationController(vsync: this, duration: const Duration(milliseconds: 550))..forward();
+
+  static const _shadows = [Shadow(color: Color(0x99000000), blurRadius: 8)];
+
+  @override
+  void didUpdateWidget(_SeekRipple old) {
+    super.didUpdateWidget(old);
+    // Each tap sends another arrow.
+    if (widget.seconds != old.seconds) _slide.forward(from: 0);
+  }
+
+  @override
+  void dispose() {
+    _slide.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final forward = seconds > 0;
+    final forward = widget.seconds > 0;
+    final edge = forward ? 1.0 : -1.0;
     return IgnorePointer(
       child: Align(
-        alignment: forward ? Alignment.centerRight : Alignment.centerLeft,
+        alignment: Alignment(edge, 0),
         child: FractionallySizedBox(
           widthFactor: 0.42,
           heightFactor: 1,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: const Color(0x1AFFFFFF),
-              borderRadius: forward
-                  ? const BorderRadius.horizontal(left: Radius.elliptical(400, 600))
-                  : const BorderRadius.horizontal(right: Radius.elliptical(400, 600)),
-            ),
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(forward ? Icons.fast_forward_rounded : Icons.fast_rewind_rounded, color: Colors.white, size: 30),
-                  const SizedBox(height: 4),
-                  Text(
-                    '${forward ? '+' : '−'}${seconds.abs()} s',
-                    style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              SizedBox(
+                height: 40,
+                child: AnimatedBuilder(
+                  animation: _slide,
+                  builder: (context, child) {
+                    final t = _slide.value;
+                    // From just inside the middle of the side toward its edge, quickly in and fading out as it nears it.
+                    final x = Curves.easeOutCubic.transform(t);
+                    final opacity = t < 0.15 ? t / 0.15 : (1 - (t - 0.55) / 0.45).clamp(0.0, 1.0);
+                    return Align(
+                      alignment: Alignment(edge * (-0.15 + x * 0.95), 0),
+                      child: Opacity(opacity: opacity, child: child),
+                    );
+                  },
+                  child: Icon(
+                    forward ? Icons.fast_forward_rounded : Icons.fast_rewind_rounded,
+                    color: Colors.white,
+                    size: 36,
+                    shadows: _shadows,
                   ),
-                ],
+                ),
               ),
-            ),
+              const SizedBox(height: 2),
+              Text(
+                '${forward ? '+' : '−'}${widget.seconds.abs()} s',
+                style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700, shadows: _shadows),
+              ),
+            ],
           ),
         ),
       ),
