@@ -11,8 +11,8 @@ import 'link_reports.dart';
 import 'report_text.dart';
 import 'trail.dart';
 
-/// Errors, crashes, how long startup and opening videos take and how fast the link to the PC is, sent to BlackPearl's developer through Sentry unless
-/// Settings › Send crash reports is off. Nothing names the user: file paths, titles, network and web addresses, names
+/// Errors, crashes, how long startup and opening videos take, how fast the link to the PC is, and sessions that count
+/// how many people use the app, sent to BlackPearl's developer through Sentry unless Settings › Send crash reports is off. Nothing names the user: file paths, titles, network and web addresses, names
 /// and ids are removed first, and there are no screenshots or replays. The only breadcrumbs are the app's own notes
 /// ([Trail]), and only while Settings › Send the app's log is on as well.
 ///
@@ -105,8 +105,10 @@ abstract final class CrashReports {
       ..enablePrintBreadcrumbs = false
       // Its transactions are named after widget keys, which can hold titles.
       ..enableUserInteractionTracing = false
-      // Sessions carry an id for the installation.
-      ..enableAutoSessionTracking = false
+      // Sessions count the people using the app: how many use it each day and on which version. Sentry's Android SDK
+      // tracks them, under the random id it keeps for this installation (LinkEngine.kt); errors from Dart still go
+      // without it (scrubEvent).
+      ..enableAutoSessionTracking = true
       ..attachScreenshot = false
       ..attachViewHierarchy = false
       ..beforeBreadcrumb = ((crumb, _) => crumb != null && Trail.keeps(crumb) ? crumb : null)

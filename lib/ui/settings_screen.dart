@@ -177,7 +177,9 @@ class SettingsScreen extends StatelessWidget {
                       padding: EdgeInsets.only(right: 8),
                       child: Text(
                         'Errors, crashes, how long startup and opening videos take, and how fast the connection to the PC is '
-                        "go to BlackPearl's developer through Sentry. File paths, titles, addresses and names are removed first.",
+                        "go to BlackPearl's developer through Sentry. File paths, titles, addresses and names are removed first. "
+                        'Each time you use the app is also counted, under a random number made for this installation, so the '
+                        'developer knows how many people use BlackPearl.',
                         style: TextStyle(color: Palette.muted, fontSize: 13, height: 1.35),
                       ),
                     ),
