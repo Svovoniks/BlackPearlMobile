@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:blackpearl_mobile/update/android_update_platform.dart';
@@ -48,6 +50,49 @@ class FakeServer {
     await socket.flush();
     socket.destroy();
   }
+}
+
+/// Takes the first 10,000 bytes into the real file, then fails as Android does on a full phone. Like a real file, the
+/// error shows only when the file is closed.
+class FullPhone implements StreamConsumer<List<int>> {
+  FullPhone(this.real);
+  final File real;
+  static const room = 10000;
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    var written = 0;
+    await for (final chunk in stream) {
+      if (written + chunk.length > room) {
+        real.writeAsBytesSync(chunk.sublist(0, room - written), mode: FileMode.append);
+        throw FileSystemException('write failed', real.path, const OSError('No space left on device', 28));
+      }
+      real.writeAsBytesSync(chunk, mode: FileMode.append);
+      written += chunk.length;
+    }
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
+class FullPhoneFile implements File {
+  FullPhoneFile(this.real);
+  final File real;
+  @override
+  String get path => real.path;
+  @override
+  IOSink openWrite({FileMode mode = FileMode.write, Encoding encoding = utf8}) => IOSink(FullPhone(real));
+  @override
+  Future<bool> exists() => real.exists();
+  @override
+  Future<int> length() => real.length();
+  @override
+  Future<File> rename(String newPath) => real.rename(newPath);
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) => real.delete(recursive: recursive);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 void main() {
@@ -147,5 +192,26 @@ void main() {
       throwsA(isA<SocketException>()),
     );
     server = await FakeServer.start();
+  });
+
+  test('a full phone fails at once with its own error, and leaves no file', () async {
+    server.answer = (request, offset, number) => FakeServer.send(request, offset);
+    Object? error;
+    await IOOverrides.runZoned(
+      () async {
+        try {
+          await AndroidUpdatePlatform(appVersion: '1', retryDelays: noWait).download(server.url, path, (_) {});
+        } catch (e) {
+          error = e;
+        }
+      },
+      createFile: (name) {
+        final real = Zone.root.run(() => File(name));
+        return name.endsWith('.part') ? FullPhoneFile(real) : real;
+      },
+    );
+    expect(error, isA<FileSystemException>().having((e) => e.osError?.errorCode, 'errno', 28));
+    expect(server.ranges.length, 1);
+    expect(File(path).existsSync() || File('$path.part').existsSync(), isFalse);
   });
 }

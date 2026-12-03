@@ -51,7 +51,7 @@ class AndroidUpdatePlatform implements UpdatePlatform {
     final part = File('$path.part');
     try {
       if (await part.exists()) await part.delete();
-      var saved = 0, misses = 0;
+      var saved = 0, misses = 0, tries = 1;
       while (true) {
         try {
           await _downloadFrom(url, part, saved, progress);
@@ -61,10 +61,7 @@ class AndroidUpdatePlatform implements UpdatePlatform {
           saved = await part.exists() ? await part.length() : 0;
           if (saved > before) misses = 0;
           if (!_retryable(e) || misses >= retryDelays.length) rethrow;
-          Trail.note('update', 'download broke off, trying again', {
-            'error': e.runtimeType.toString(),
-            'try': misses + 2,
-          });
+          Trail.note('update', 'download broke off, trying again', {'error': e.runtimeType.toString(), 'try': ++tries});
           await Future<void>.delayed(retryDelays[misses++]);
         }
       }
@@ -105,11 +102,24 @@ class AndroidUpdatePlatform implements UpdatePlatform {
         received += chunk.length;
         progress(received);
       }
+      // A full phone shows only here, as the file's writes fail.
+      final written = sink;
+      sink = null;
+      await written.close();
+    } catch (_) {
+      // What arrived stays in the file for the next try. A file that can't be written fails the download instead of the
+      // connection's error, as it isn't worth another try.
+      final written = sink;
+      sink = null;
+      if (written != null) {
+        try {
+          await written.close();
+        } on FileSystemException {
+          rethrow;
+        } catch (_) {}
+      }
+      rethrow;
     } finally {
-      // What arrived stays in the file for the next try.
-      try {
-        await sink?.close();
-      } catch (_) {}
       client.close(force: true);
     }
   }
@@ -123,10 +133,11 @@ class AndroidUpdatePlatform implements UpdatePlatform {
   );
 
   /// A connection that broke, stalled or never opened, or a server error, may work on the next try. A missing file, a
-  /// full phone or a refused certificate won't.
+  /// full phone or a refused certificate won't; a handshake cut off by a network switch may.
   static bool _retryable(Object error) => switch (error) {
     _StatusException(:final status) => status >= 500 || status == HttpStatus.tooManyRequests,
-    HandshakeException() => false,
+    HandshakeException(:final message, :final osError) when '$message $osError'.toUpperCase().contains('CERTIFICATE') =>
+      false,
     SocketException() || HttpException() || TimeoutException() || TlsException() => true,
     _ => false,
   };
