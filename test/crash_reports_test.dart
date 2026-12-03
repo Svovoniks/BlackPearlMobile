@@ -177,7 +177,7 @@ void main() {
       expect(options.replay.sessionSampleRate, 0);
       expect(options.replay.onErrorSampleRate, 0);
       expect(options.enableUserInteractionTracing, isFalse);
-      expect(options.enableAutoSessionTracking, isFalse);
+      expect(options.enableAutoSessionTracking, isTrue, reason: 'sessions count the people using the app');
       expect(options.release, 'blackpearl-mobile@0.8.2');
       expect(options.environment, 'production');
       expect(options.tracesSampleRate, 0.1);

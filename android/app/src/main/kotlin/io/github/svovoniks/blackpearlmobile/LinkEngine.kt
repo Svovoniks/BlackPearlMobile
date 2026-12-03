@@ -21,7 +21,7 @@ object LinkEngine {
     fun get(context: Context): FlutterEngine {
         FlutterEngineCache.getInstance().get(ID)?.let { return it }
         val app = context.applicationContext
-        sameCrashReportIdForEveryone(app)
+        ownCrashReportId(app)
         // Plugins register themselves with an engine made this way.
         val engine = FlutterEngine(app)
         channel = MethodChannel(engine.dartExecutor.binaryMessenger, "blackpearl/background").apply {
@@ -52,21 +52,22 @@ object LinkEngine {
 
     /**
      * Sentry's Android SDK gives each installation a random id, kept in the file `INSTALLATION` in the app's files
-     * folder, and puts it on the crashes it reports itself (Java crashes, ANRs, and through the scope NDK crashes) as
-     * the user's and the device's id. Crash reports promise no such id (lib/diagnostics/crash_reports.dart), so every
-     * installation gets the same one. It runs before the engine starts Dart, and so before Sentry starts and reads the
-     * file.
+     * folder. Sessions are counted by it, which is how many people use the app is known
+     * (lib/diagnostics/crash_reports.dart), and it is on the crashes the SDK reports itself (Java crashes, ANRs, NDK
+     * crashes) as the user's and the device's id. Versions up to 0.12.30 wrote the same zeros there on every phone, which
+     * would count every phone as one; that file is deleted, so Sentry makes a random id in its place. It runs before
+     * the engine starts Dart, and so before Sentry starts and reads the file.
      */
-    private fun sameCrashReportIdForEveryone(app: Context) {
+    private fun ownCrashReportId(app: Context) {
         try {
             val file = java.io.File(app.filesDir, "INSTALLATION")
-            if (!file.exists() || file.readText() != SHARED_INSTALLATION_ID) file.writeText(SHARED_INSTALLATION_ID)
+            if (file.exists() && file.readText() == OLD_SHARED_INSTALLATION_ID) file.delete()
         } catch (_: Exception) {
-            // Sentry then makes its own id; Settings › Send crash reports still turns reports off.
+            // The phone keeps the shared id and counts with every other phone that kept it; nothing else changes.
         }
     }
 
-    private const val SHARED_INSTALLATION_ID = "00000000000000000000000000000000"
+    private const val OLD_SHARED_INSTALLATION_ID = "00000000000000000000000000000000"
 
     /**
      * Tells the app about a button of the notification or the media controls: `toggle`, `play`, `pause`, `next`,

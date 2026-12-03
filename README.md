@@ -165,11 +165,13 @@ hour, and a stretch with no video read in it (a phone left connected in the back
 `--dart-define=SENTRY_DSN=<dsn>` starts Sentry; CI passes the repository secret `SENTRY_DSN`, and local builds and
 tests send nothing. `--dart-define=SENTRY_ENVIRONMENT=<name>` (default `production`) names the environment; outside
 production every transaction is sent, in production one in ten, except the link's timings, which all go. There are no
-screenshots, replays, Sentry logs or sessions, the user, device and server names are cleared, and
+screenshots, replays or Sentry logs, the user, device and server names are cleared, and
 `lib/diagnostics/report_text.dart` replaces paths, web and network addresses and long ids in error messages, with the
 desktop app's rules. Android's native crashes (Java and NDK)
-are sent by Sentry's Android SDK and don't pass through that scrubbing. That SDK names the user and the device with an
-id it keeps per installation, so before Sentry starts, `LinkEngine.kt` sets that id to the same zeros on every phone.
+are sent by Sentry's Android SDK and don't pass through that scrubbing. That SDK names the user and the device with a
+random id it keeps per installation (the file `INSTALLATION`), and counts sessions by it: Sentry's release health shows
+how many people use the app each day and on which version. Versions up to 0.12.30 set that id to the same zeros on every
+phone; before Sentry starts, `LinkEngine.kt` deletes such a file so that Sentry makes a random one.
 
 The only breadcrumbs are the app's log (`lib/diagnostics/trail.dart`): the last 100 notes the app wrote itself about
 connecting to the PC, opening videos and updating, in fixed words and codes, never a title, name, address or anything
