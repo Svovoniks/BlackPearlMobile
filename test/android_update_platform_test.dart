@@ -195,7 +195,16 @@ void main() {
   });
 
   test('a full phone fails at once with its own error, and leaves no file', () async {
-    server.answer = (request, offset, number) => FakeServer.send(request, offset);
+    // Slowly, so the writes fail while the file still arrives, as with a real APK.
+    server.answer = (request, offset, number) async {
+      final response = request.response..contentLength = file.length;
+      for (var at = 0; at < file.length; at += 5000) {
+        response.add(file.sublist(at, at + 5000));
+        await response.flush();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await response.close();
+    };
     Object? error;
     await IOOverrides.runZoned(
       () async {

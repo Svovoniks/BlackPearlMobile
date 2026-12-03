@@ -96,6 +96,8 @@ class AndroidUpdatePlatform implements UpdatePlatform {
         throw _StatusException(response.statusCode, url);
       }
       sink = part.openWrite(mode: received > 0 ? FileMode.append : FileMode.write);
+      // A failed write shows in close() below; unheard, it would also escape as an uncaught error.
+      sink.done.ignore();
       // A stalled download fails instead of hanging.
       await for (final chunk in response.timeout(const Duration(seconds: 30))) {
         sink.add(chunk);
