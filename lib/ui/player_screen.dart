@@ -165,7 +165,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     playback.upNext.removeListener(_upNextChanged);
     widget.settings?.removeListener(_syncShape);
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
-    unawaited(SystemChrome.setPreferredOrientations([]));
+    unawaited(_applyOrientations(const []));
     _hideTimer?.cancel();
     _rippleTimer?.cancel();
     _tapWindow?.cancel();
@@ -297,8 +297,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       } on MissingPluginException {
         // Not on Android.
       }
+    } else {
+      // Following the phone's tilt ends now, not at its next reading, which a phone lying flat may never give. Not
+      // awaited, so Flutter's shape is sent at once, before anything a player opened next asks.
+      unawaited(_endLandscape());
     }
     await SystemChrome.setPreferredOrientations(wanted);
+  }
+
+  Future<void> _endLandscape() async {
+    try {
+      await _display.invokeMethod<void>('landscapeEnd');
+    } on PlatformException {
+      // No window to ask.
+    } on MissingPluginException {
+      // Not on Android.
+    }
   }
 
   // A new activity (after the old one went away while the player stayed open, as when the small window is closed)

@@ -55,6 +55,10 @@ class MainActivity : FlutterActivity() {
                 // Flutter's landscape (the user's rotation) doesn't do.
                 landscape.start()
                 result.success(null)
+            } else if (call.method == "landscapeEnd") {
+                // The player asks for another shape, or closes: the tilt no longer matters.
+                landscape.stop()
+                result.success(null)
             } else {
                 result.notImplemented()
             }
