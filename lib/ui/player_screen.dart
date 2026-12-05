@@ -279,7 +279,25 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     // A shape held since the small window (the player had none of its own then) ends here, so letting go of it later
     // can't undo this one.
     if (wanted.isNotEmpty) unawaited(pip.release());
-    unawaited(SystemChrome.setPreferredOrientations(wanted));
+    unawaited(_applyOrientations(wanted));
+  }
+
+  // A wide video turns over when the phone is turned over, even with auto-rotate off: Android's sensor landscape, as
+  // video players do, where Flutter's landscape keeps to one side while the rotation is locked. Elsewhere, as Flutter
+  // asks it.
+  Future<void> _applyOrientations(List<DeviceOrientation> wanted) async {
+    if (listEquals(wanted, landscapeOrientations)) {
+      try {
+        await _display.invokeMethod<void>('landscapeEitherWay');
+        return;
+      } on PlatformException {
+        // No window to ask.
+        return;
+      } on MissingPluginException {
+        // Not on Android.
+      }
+    }
+    await SystemChrome.setPreferredOrientations(wanted);
   }
 
   // A new activity (after the old one went away while the player stayed open, as when the small window is closed)
@@ -287,7 +305,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _activityAttached() {
     _syncPip();
     _applySystemUi();
-    if (_orientations.isNotEmpty) unawaited(SystemChrome.setPreferredOrientations(_orientations));
+    if (_orientations.isNotEmpty) unawaited(_applyOrientations(_orientations));
   }
 
   bool _askingConvert = false;
