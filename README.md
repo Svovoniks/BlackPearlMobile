@@ -43,7 +43,11 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
 - **Watching on the phone.** The PC sends the video over the same direct link; the phone plays it with libmpv
   (media_kit) through a small HTTP server on `127.0.0.1` that turns the player's byte ranges into reads on the link's
   `media-v1` channel. At home the phone gets the file itself; away from home it asks for a 720p conversion by default
-  (Settings › Quality away from home; the player's tune button changes it for one video). The phone reports where it is
+  (Settings › Quality away from home; the player's tune button changes it for one video). A video that started at home
+  and goes on away from it (the Wi-Fi gone, a VPN turned on) moves to that conversion, and one that keeps running out of
+  data steps down a quality, unless its quality was picked by hand; the next episodes of the viewing open at it too. Away
+  from home the phone reads the video on four more connections beside the link (PHONE-REMOTE.md, "Media links"): over a
+  relay one connection carries little, and the link's commands then never wait behind video. The phone reports where it is
   every 10 seconds, when it pauses and when it stops, so the PC's Continue watching and watched marks follow.
   **Continue on PC** hands the video back: the PC plays it from where the phone was.
 - **The player.** Play and pause, back and forward 10 s (or double-tap a side), and for an episode Previous and Next,

@@ -43,6 +43,54 @@ void main() {
       }
     });
 
+    test('with media links open, reads go out on them, to the one with the fewest in flight', () {
+      final main = <String>[], one = <String>[], two = <String>[];
+      final reader = MediaReader(send: main.add, window: 2);
+      reader.addLane(1, one.add);
+      reader.addLane(2, two.add);
+      expect(reader.lanes, 2);
+      final reads = [for (var i = 0; i < 5; i++) reader.read('file/a', i * 10, 10)];
+      List<int> ids(List<String> sent) => [for (final s in sent) if (jsonDecode(s)['type'] == 'read') jsonDecode(s)['id'] as int];
+      // Two on each media link, none on the link's own channel, and the fifth waits for a place.
+      expect(main, isEmpty);
+      expect(ids(one), [reads[0].id, reads[2].id]);
+      expect(ids(two), [reads[1].id, reads[3].id]);
+      // A reply on either finishes its read, and the waiting one takes the free place.
+      reader.onBinary(frame(reads[1].id, 0, 10, 100, List.filled(10, 2)));
+      expect(ids(two).last, reads[4].id);
+      // A cancel goes out on the channel its read went on.
+      reads[0].cancel();
+      expect(jsonDecode(one.last), {'type': 'cancel', 'id': reads[0].id});
+      for (final read in reads) {
+        read.future.ignore();
+        read.cancel();
+      }
+    });
+
+    test("a media link that closes sends its reads again on the others, under new ids, and its late frames don't count", () async {
+      final main = <String>[], one = <String>[], two = <String>[];
+      final reader = MediaReader(send: main.add, window: 4);
+      reader.addLane(1, one.add);
+      reader.addLane(2, two.add);
+      final first = reader.read('file/a', 0, 10), second = reader.read('file/a', 10, 10);
+      final lost = jsonDecode(one.single) as Map<String, dynamic>;
+      expect(lost['offset'], 0);
+      reader.removeLane(1);
+      final again = jsonDecode(two.last) as Map<String, dynamic>;
+      expect(again['offset'], 0);
+      expect(again['id'], isNot(lost['id']));
+      // A frame for the old id is no longer anyone's.
+      reader.onBinary(frame(lost['id'] as int, 0, 10, 100, List.filled(10, 9)));
+      reader.onBinary(frame(again['id'] as int, 0, 10, 100, List.filled(10, 1)));
+      expect((await first.future).bytes, List.filled(10, 1));
+      // With no media link left, reads go on the link's own channel again.
+      reader.removeLane(2);
+      expect(reader.lanes, 1);
+      expect(jsonDecode(main.single)['offset'], 10);
+      reader.onBinary(frame(second.id, 0, 10, 100, List.filled(10, 3)));
+      expect((await second.future).bytes, List.filled(10, 3));
+    });
+
     test('a canceled read tells the PC and frees its place', () {
       final sent = <String>[];
       final reader = MediaReader(send: sent.add, window: 1);

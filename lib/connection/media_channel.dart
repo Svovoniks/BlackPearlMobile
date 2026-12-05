@@ -28,9 +28,15 @@ class MediaReadException implements Exception {
 
 /// One read in progress; [cancel] tells the PC to stop sending it.
 class MediaRead {
-  MediaRead._(this._reader, this.id);
+  MediaRead._(this._reader, this._id, this._resource, this._offset, this._count);
   final MediaReader _reader;
-  final int id;
+  // A read sent again on another media link, after its own closed, goes under a new id: a late frame of the old one
+  // can't land in it.
+  int _id;
+  int get id => _id;
+  final String _resource;
+  final int _offset, _count;
+  _Lane? _lane;
   final Completer<MediaReply> _done = Completer();
   Uint8List? _bytes;
   int _received = 0;
@@ -41,11 +47,18 @@ class MediaRead {
   void cancel() => _reader._cancel(this);
 }
 
+// A `media-v1` channel reads go out on: the link's own, or a media link's.
+class _Lane {
+  _Lane(this.send);
+  final void Function(String text) send;
+  int active = 0;
+}
+
 /// The phone's side of the `media-v1` channel (PHONE-REMOTE.md): reads go out as text, replies come back as binary
 /// frames with a 24-byte header. At most [window] reads are in flight; others wait their turn, so the PC never queues
 /// more than it would answer.
 class MediaReader {
-  MediaReader({required this.send, this.window = 8, this.timeout = const Duration(seconds: 30)});
+  MediaReader({required this.send, this.window = 8, this.timeout = const Duration(seconds: 30)}) : _main = _Lane(send);
 
   /// Sends a text message on the media channel.
   final void Function(String text) send;
@@ -56,7 +69,57 @@ class MediaReader {
   static const int headerBytes = 24;
 
   final Map<int, MediaRead> _active = {};
-  final Queue<(MediaRead, String, int, int)> _waiting = Queue();
+  final Queue<MediaRead> _waiting = Queue();
+
+  // The link's own media channel, and media links (PHONE-REMOTE.md, "Media links") by their number. While there are
+  // media links, new reads go on them, each to the one with the fewest in flight, and the link's own connection carries
+  // no video to hold up its commands and answers. Each channel has [window] reads in flight at most.
+  final _Lane _main;
+  final Map<Object, _Lane> _lanes = {};
+
+  /// How many channels reads go out on.
+  int get lanes => _lanes.isEmpty ? 1 : _lanes.length;
+
+  /// A media link's channel is open: new reads may go out on it as well.
+  void addLane(Object key, void Function(String text) send) {
+    if (_closed) return;
+    _lanes[key] = _Lane(send);
+    _pump();
+  }
+
+  /// A media link closed: its reads go out again, on the channels left, ahead of those still waiting.
+  void removeLane(Object key) {
+    final lane = _lanes.remove(key);
+    if (lane == null) return;
+    final orphaned = _active.values.where((read) => identical(read._lane, lane)).toList()..sort((a, b) => b.id.compareTo(a.id));
+    for (final read in orphaned) {
+      _active.remove(read.id);
+      read._lane = null;
+      read._bytes = null;
+      read._received = 0;
+      read._sent = false;
+      read._sentAt = null;
+      _next = (_next + 1) & 0x7fffffff;
+      read._id = _next;
+      _waiting.addFirst(read);
+    }
+    _idleIfDone();
+    _pump();
+  }
+
+  _Lane? _freeLane() {
+    _Lane? best;
+    for (final lane in _lanes.isEmpty ? [_main] : _lanes.values) {
+      if (lane.active < window && (best == null || lane.active < best.active)) best = lane;
+    }
+    return best;
+  }
+
+  MediaRead? _release(int id) {
+    final read = _active.remove(id);
+    if (read?._lane case final lane?) lane.active--;
+    return read;
+  }
   int _next = 0;
   bool _closed = false;
   String _closedReason = 'The connection to the PC closed.';
@@ -98,28 +161,32 @@ class MediaReader {
   MediaRead read(String resource, int offset, int count) {
     if (count < 1 || count > maxRead || offset < 0) throw ArgumentError('Invalid read');
     _next = (_next + 1) & 0x7fffffff;
-    final read = MediaRead._(this, _next);
+    final read = MediaRead._(this, _next, resource, offset, count);
     if (_closed) {
       read._done.completeError(MediaReadException('closed', _closedReason));
       return read;
     }
-    _waiting.add((read, resource, offset, count));
+    _waiting.add(read);
     _pump();
     return read;
   }
 
   void _pump() {
-    while (!_closed && _active.length < window && _waiting.isNotEmpty) {
-      final (read, resource, offset, count) = _waiting.removeFirst();
+    while (!_closed && _waiting.isNotEmpty) {
+      final lane = _freeLane();
+      if (lane == null) break;
+      final read = _waiting.removeFirst();
       if (read._done.isCompleted) continue;
       if (_active.isEmpty) _busySince ??= clock.now();
-      // Only a read with none ahead of it is timed to its first frame: the PC answers in order, so a later one also waits
-      // for the replies before it.
-      read._sentAt = _active.isEmpty ? clock.now() : null;
+      // Only a read with none ahead of it on its channel is timed to its first frame: the PC answers each channel's reads
+      // in order, so a later one also waits for the replies before it.
+      read._sentAt = lane.active == 0 ? clock.now() : null;
       _active[read.id] = read;
+      read._lane = lane;
+      lane.active++;
       read._sent = true;
       try {
-        send(jsonEncode({'type': 'read', 'id': read.id, 'resource': resource, 'offset': offset, 'count': count}));
+        lane.send(jsonEncode({'type': 'read', 'id': read.id, 'resource': read._resource, 'offset': read._offset, 'count': read._count}));
       } catch (_) {
         _finish(read, error: const MediaReadException('closed', 'The connection to the PC closed.'));
         continue;
@@ -150,13 +217,14 @@ class MediaReader {
 
   void _abort(MediaRead read, MediaReadException error) {
     if (read._done.isCompleted) return;
-    _waiting.removeWhere((waiting) => identical(waiting.$1, read));
+    _waiting.removeWhere((waiting) => identical(waiting, read));
     if (identical(_active[read.id], read)) {
-      _active.remove(read.id);
+      final lane = read._lane;
+      _release(read.id);
       _idleIfDone();
-      if (read._sent && !_closed) {
+      if (read._sent && !_closed && lane != null) {
         try {
-          send(jsonEncode({'type': 'cancel', 'id': read.id}));
+          lane.send(jsonEncode({'type': 'cancel', 'id': read.id}));
         } catch (_) {}
       }
     }
@@ -165,7 +233,7 @@ class MediaReader {
   }
 
   void _finish(MediaRead read, {MediaReply? reply, MediaReadException? error}) {
-    _active.remove(read.id);
+    if (identical(_active[read.id], read)) _release(read.id);
     if (reply != null) _usedReads++;
     _idleIfDone();
     if (!read._done.isCompleted) {
@@ -229,8 +297,9 @@ class MediaReader {
     if (_closed) return;
     _closed = true;
     _closedReason = reason;
-    final all = [..._active.values, ..._waiting.map((w) => w.$1)];
+    final all = [..._active.values, ..._waiting];
     _active.clear();
+    _lanes.clear();
     _idleIfDone();
     _waiting.clear();
     for (final read in all) {

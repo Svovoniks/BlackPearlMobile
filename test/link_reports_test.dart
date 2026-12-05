@@ -100,7 +100,7 @@ void main() {
         async.elapse(const Duration(milliseconds: 9960));
       }
       final stretch = reports(LinkReports.linkName).single;
-      expect(stretch.tags, {'link.path': 'home', 'link.network': 'server', 'link.end': 'open', 'pc.app': '0.3.166'});
+      expect(stretch.tags, {'link.path': 'home', 'link.network': 'server', 'link.end': 'open', 'link.media_links': '0', 'pc.app': '0.3.166'});
       expect(stretch.end.difference(stretch.start), LinkReports.window);
       final m = stretch.measurements;
       expect(m['rtt'], (40.0, 'ms'));

@@ -28,6 +28,10 @@ class MediaProxy {
   final Future<void> Function()? beforeRead;
   final int chunk;
   final int ahead;
+
+  // Reads kept in flight: [ahead], or two for each media link when there are more (PHONE-REMOTE.md, "Media links"), so
+  // every one of them is busy.
+  int get _ahead => max(ahead, (reader()?.lanes ?? 1) * 2);
   final Duration reconnectWait;
 
   /// How many bytes of a conversion's pieces are kept whole ([prefetch], and pieces the player read whole), most recent
@@ -123,7 +127,7 @@ class MediaProxy {
       }
       while (next < length) {
         final batch = <Future<void>>[];
-        for (; next < length && batch.length < ahead; next += chunk) {
+        for (; next < length && batch.length < _ahead; next += chunk) {
           batch.add(readFrom(next));
         }
         await Future.wait(batch);
@@ -409,7 +413,7 @@ class MediaProxy {
       next = start + first.bytes.length;
     }
     void fill() {
-      while (pending.length < ahead && next <= last && open) {
+      while (pending.length < _ahead && next <= last && open) {
         final size = min(chunk, last - next + 1);
         final at = next;
         final read = _read(resource, at, size, wanted, live, lost);
