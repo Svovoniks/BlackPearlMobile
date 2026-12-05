@@ -89,7 +89,7 @@ void main() {
 
     // The PC is at [pcMs] when the test starts and plays on (until the phone sends it `pause`, which takes [oneWayMs]
     // to arrive, as each clock question and answer does); the sound of each new place takes [fetchMs] to arrive.
-    ({PhoneSound sound, _SoundPlayer player, void Function(int ms) seekPc, int Function() pcAt}) start(
+    ({PhoneSound sound, _SoundPlayer player, _Pc link, void Function(int ms) seekPc, int Function() pcAt}) start(
       FakeAsync async, {
       required int pcMs,
       required int fetchMs,
@@ -142,7 +142,7 @@ void main() {
         pcSince = now();
       }
 
-      return (sound: sound, player: player, seekPc: seekPc, pcAt: pcAt);
+      return (sound: sound, player: player, link: link, seekPc: seekPc, pcAt: pcAt);
     }
 
     test('on a slow link it waits for the sound to arrive instead of seeking again and again, and plays in step', () {
@@ -234,6 +234,42 @@ void main() {
         async.elapse(const Duration(seconds: 6));
         expect(t.player.seeks.length - before, lessThanOrEqualTo(2));
         expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs));
+        t.sound.dispose();
+        async.flushMicrotasks();
+      });
+    });
+
+    test('skipped back on the PC, the sound goes back as soon as the state shows it, though the clock trails the state', () {
+      fakeAsync((async) {
+        final t = start(async, pcMs: 100000, fetchMs: 300);
+        t.player.readAheadMs = 30000;
+        // 100 ms after the last of the clock questions, asked every second.
+        async.elapse(const Duration(milliseconds: 10100));
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs), reason: 'in step before the skip');
+        // The PC's state has the new place at once; its clock moves there only once libVLC has done the seek.
+        final skippedFrom = t.pcAt();
+        t.link.setState(sampleState.copyWith(positionMs: skippedFrom - 10000, playing: true));
+        async.elapse(const Duration(milliseconds: 300));
+        t.seekPc(t.pcAt() - 10000);
+        async.elapse(const Duration(milliseconds: 400));
+        expect(t.player.seeks.last, lessThan(skippedFrom - 9000), reason: 'the sound played on from the old place');
+        async.elapse(const Duration(seconds: 3));
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs));
+        t.sound.dispose();
+        async.flushMicrotasks();
+      });
+    });
+
+    test('a state that never agrees with the clock is followed up for a while, not for good', () {
+      fakeAsync((async) {
+        final t = start(async, pcMs: 100000, fetchMs: 300);
+        async.elapse(const Duration(seconds: 5));
+        t.link.setState(sampleState.copyWith(positionMs: 500000, playing: true));
+        final before = t.link.asked.where((a) => a.$1 == 'clock').length;
+        async.elapse(const Duration(seconds: 10));
+        final asked = t.link.asked.where((a) => a.$1 == 'clock').length - before;
+        expect(asked, lessThanOrEqualTo(PhoneSound.chaseMs ~/ 100 + 11));
+        expect((t.player.positionMs - t.pcAt()).abs(), lessThan(PhoneSound.seekBeyondMs), reason: 'the clock is what it follows');
         t.sound.dispose();
         async.flushMicrotasks();
       });
@@ -539,6 +575,11 @@ class _SoundPlayer extends Fake implements Player {
 
   final int Function() now;
   int fetchMs;
+
+  /// How far ahead of where it plays it has read (libmpv's cache), 0 for nothing: a seek back into what it read since
+  /// it last went to a new place, or ahead within it, plays from there at once.
+  int readAheadMs = 0;
+  int _cachedFrom = 0;
   int pauses = 0;
   final List<int> seeks = [];
   bool playing = false;
@@ -549,8 +590,13 @@ class _SoundPlayer extends Fake implements Player {
 
   int get positionMs => playing ? _from + (max(0, now() - _since) * _rate).round() : _from;
 
+  bool get audible => playing && now() >= _since;
+
+  int get _bufferedTo => readAheadMs > 0 && now() >= _since ? positionMs + readAheadMs : _from;
+
   @override
-  PlayerState get state => PlayerState(position: Duration(milliseconds: positionMs), playing: playing);
+  PlayerState get state =>
+      PlayerState(position: Duration(milliseconds: positionMs), playing: playing, buffer: Duration(milliseconds: _bufferedTo));
 
   @override
   late final PlayerStream stream = PlayerStream(
@@ -566,16 +612,19 @@ class _SoundPlayer extends Fake implements Player {
 
   @override
   Future<void> open(Playable playable, {bool play = true}) async {
-    _from = (playable as Media).start?.inMilliseconds ?? 0;
+    _from = _cachedFrom = (playable as Media).start?.inMilliseconds ?? 0;
     _since = now() + fetchMs;
     playing = play;
   }
 
   @override
   Future<void> seek(Duration position, {bool synchronized = true}) async {
-    seeks.add(position.inMilliseconds);
-    _from = position.inMilliseconds;
-    _since = now() + fetchMs;
+    final to = position.inMilliseconds;
+    seeks.add(to);
+    final read = readAheadMs > 0 && to >= _cachedFrom && to < _bufferedTo;
+    if (!read) _cachedFrom = to;
+    _from = to;
+    _since = now() + (read ? 30 : fetchMs);
   }
 
   @override
