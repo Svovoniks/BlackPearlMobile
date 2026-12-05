@@ -282,9 +282,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     unawaited(_applyOrientations(wanted));
   }
 
-  // A wide video turns over when the phone is turned over, even with auto-rotate off: Android's sensor landscape, as
-  // video players do, where Flutter's landscape keeps to one side while the rotation is locked. Elsewhere, as Flutter
-  // asks it.
+  // A wide video turns over when the phone is turned over, even with auto-rotate off: the app follows the phone's tilt
+  // itself (LandscapeEitherWay.kt), where Flutter's landscape keeps to one side while the rotation is locked. Elsewhere,
+  // as Flutter asks it. An activity that can't be asked now asks nothing of Flutter either; the next one asks again
+  // (_activityAttached).
   Future<void> _applyOrientations(List<DeviceOrientation> wanted) async {
     if (listEquals(wanted, landscapeOrientations)) {
       try {

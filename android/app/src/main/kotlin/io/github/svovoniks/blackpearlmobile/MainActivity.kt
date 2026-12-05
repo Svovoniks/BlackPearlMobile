@@ -3,7 +3,6 @@ package io.github.svovoniks.blackpearlmobile
 import android.Manifest
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import androidx.lifecycle.Lifecycle
@@ -26,6 +25,7 @@ class MainActivity : FlutterActivity() {
     override fun shouldDestroyEngineWithHost(): Boolean = false
 
     private var pictureInPicture: PictureInPicture? = null
+    private val landscape = LandscapeEitherWay(this)
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -53,7 +53,7 @@ class MainActivity : FlutterActivity() {
             } else if (call.method == "landscapeEitherWay") {
                 // A wide video's player: landscape, turned over with the phone even while auto-rotate is off, which
                 // Flutter's landscape (the user's rotation) doesn't do.
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                landscape.start()
                 result.success(null)
             } else {
                 result.notImplemented()
@@ -155,10 +155,12 @@ class MainActivity : FlutterActivity() {
             pictureInPicture?.shown()
         }
         pictureInPicture?.visible()
+        landscape.show()
     }
 
     override fun onStop() {
         pictureInPicture?.hidden()
+        landscape.hide()
         if (shownUnresumed) {
             shownUnresumed = false
             pictureInPicture?.hiddenAgain()
@@ -167,6 +169,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        landscape.stop()
         pictureInPicture?.dispose()
         pictureInPicture = null
         super.onDestroy()
