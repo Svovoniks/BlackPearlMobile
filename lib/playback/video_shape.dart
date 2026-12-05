@@ -14,6 +14,9 @@ import 'package:media_kit/media_kit.dart';
   return ((pictureWidth ?? 0).toDouble(), (pictureHeight ?? 0).toDouble());
 }
 
+/// A wide video's player: sideways either way round.
+const landscapeOrientations = [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight];
+
 /// The ways up the player allows for a video of this size: landscape either way round for a wide one, portrait either
 /// way up for a tall one, and none (it turns with the phone) when it [follows] the phone. Null keeps what it has: the
 /// size isn't known yet, or the video is square.
@@ -22,6 +25,6 @@ List<DeviceOrientation>? playerOrientations((double, double) size, {required boo
   final (width, height) = size;
   if (width <= 0 || height <= 0 || width == height) return null;
   return width > height
-      ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]
+      ? landscapeOrientations
       : const [DeviceOrientation.portraitUp, DeviceOrientation.portraitDown];
 }
