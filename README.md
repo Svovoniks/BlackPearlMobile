@@ -70,7 +70,8 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   however the phone is held; Settings › Turn with the phone makes the player turn with the phone instead.
   Then a wide video held upright plays at the top of the screen, with its title, the controls and Up next under it,
   as in YouTube's app. Turned sideways, or swiped up (or its full-screen button), it fills the screen; a swipe down
-  there takes it back upright. Either way it keeps that shape until the phone is turned to match. Swiped up (on the
+  there takes it back upright. Either way it keeps that shape until the phone is turned to match. Full screen turns
+  over with the phone from one side to the other even while auto-rotate is off, as without the setting. Swiped up (on the
   video or the controls under it), the video grows up from its bottom edge with the finger, and in full screen a swipe
   down slides it down and a little smaller. Pulled down by the video, it follows the finger to the middle of the screen
   while what is under it slides down and fades; let go, it shrinks on into the small window (below). Swiped down below

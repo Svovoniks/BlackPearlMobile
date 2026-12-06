@@ -30,7 +30,12 @@ import io.flutter.plugin.common.MethodChannel
  * (a video plays), leaving the app moves the activity to a small window: by itself on Android 12 and later, and from
  * onUserLeaveHint before that. The window has a Play/Pause button, which the player handles.
  */
-class PictureInPicture(private val activity: Activity, messenger: BinaryMessenger) {
+class PictureInPicture(
+    private val activity: Activity,
+    messenger: BinaryMessenger,
+    // Turns a held landscape over with the phone while auto-rotate is off (followWhenMatched()).
+    private val tilt: LandscapeEitherWay,
+) {
     companion object {
         private const val ACTION_TOGGLE = "io.github.svovoniks.blackpearlmobile.PIP_TOGGLE"
         // The activity's instance that owns the channel now. An old activity going away after a new one attached must
@@ -192,7 +197,8 @@ class PictureInPicture(private val activity: Activity, messenger: BinaryMessenge
      * is held that way (as in other video players, which come back sideways and follow the phone after it is turned
      * to match). With auto-rotate off, it works again once Android's locked rotation has the same shape, which Android
      * restores a moment after the window expands; otherwise the player keeps the shape until it closes, which releases
-     * it (player_screen.dart).
+     * it (player_screen.dart). A held landscape still turns over when the phone is turned over, as in other video
+     * players: Android's own landscape keeps to one side while the rotation is locked.
      */
     fun expanded() {
         if (!holding) return
@@ -215,9 +221,15 @@ class PictureInPicture(private val activity: Activity, messenger: BinaryMessenge
         val resolver = activity.contentResolver
         if (Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0) != 1) {
             val locked = Settings.System.getInt(resolver, Settings.System.USER_ROTATION, Surface.ROTATION_0)
-            if (shapeOf(locked == Surface.ROTATION_90 || locked == Surface.ROTATION_270) == fullShape) release()
+            if (shapeOf(locked == Surface.ROTATION_90 || locked == Surface.ROTATION_270) == fullShape) {
+                release()
+            } else if (fullShape == Configuration.ORIENTATION_LANDSCAPE && !tilt.active) {
+                tilt.start()
+            }
             return
         }
+        // Auto-rotate on (again): the held landscape turns over by itself.
+        if (tilt.end()) activity.requestedOrientation = held
         if (outOfSight) return
         val listener = object : OrientationEventListener(activity) {
             override fun onOrientationChanged(degrees: Int) {
@@ -247,6 +259,8 @@ class PictureInPicture(private val activity: Activity, messenger: BinaryMessenge
     fun hold(landscape: Boolean) {
         sawFullScreen()
         stopFollowing()
+        // A shape asked anew; turning over with the phone starts again below (expanded()) if it applies.
+        tilt.stop()
         val requested = if (landscape) ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
         fullShape = if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
         holding = true
@@ -261,7 +275,10 @@ class PictureInPicture(private val activity: Activity, messenger: BinaryMessenge
         if (!holding) return
         holding = false
         // Unless the player asked for a shape of its own meanwhile.
-        if (activity.requestedOrientation == held) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val turnedOver = tilt.end()
+        if (turnedOver || activity.requestedOrientation == held) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     /** The app went out of sight while the shape is held: the sensor rests until it is back. */
