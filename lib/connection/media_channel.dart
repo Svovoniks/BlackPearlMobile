@@ -44,6 +44,8 @@ class MediaRead {
   int _received = 0;
   bool _sent = false;
   DateTime? _sentAt;
+  // Fails it when no frame has arrived for a while ([MediaReader._arm]).
+  Timer? _timer;
 
   Future<MediaReply> get future => _done.future;
   void cancel() => _reader._cancel(this);
@@ -98,8 +100,9 @@ class MediaReader {
   final Queue<MediaRead> _waitingOnLink = Queue();
 
   // The link's own media channel, and media links (PHONE-REMOTE.md, "Media links") by their number. While there are
-  // media links, new reads go on them, each to the one with the fewest in flight, and the link's own connection carries
-  // no video to hold up its commands and answers. Each channel has [window] reads in flight at most.
+  // media links, new reads go on them, each to the one that would have it here soonest ([_freeLane]), and the link's
+  // own connection carries no video to hold up its commands and answers. Each channel has [window] reads in flight at
+  // most.
   final _Lane _main;
   final Map<Object, _Lane> _lanes = {};
 
@@ -123,9 +126,9 @@ class MediaReader {
     final orphaned = _active.values.where((read) => identical(read._lane, lane)).toList()..sort((a, b) => b.id.compareTo(a.id));
     for (final read in orphaned) {
       _active.remove(read.id);
+      _settle(read);
       read._lane = null;
       read._owed = 0;
-      read._bytes = null;
       read._received = 0;
       read._sent = false;
       read._sentAt = null;
@@ -266,7 +269,8 @@ class MediaReader {
   // frame at all has arrived for [timeout].
   DateTime _lastFrame = DateTime.now();
   void _arm(MediaRead read) {
-    Timer(timeout, () {
+    read._timer?.cancel();
+    read._timer = Timer(timeout, () {
       if (!identical(_active[read.id], read)) return;
       if (DateTime.now().difference(_lastFrame) < timeout) {
         _arm(read);
@@ -282,8 +286,17 @@ class MediaReader {
     _abort(read, const MediaReadException('canceled', 'Canceled'));
   }
 
+  // A read that ended lets go of its timer, which would keep it, and of its reply's bytes: at a few megabits a second
+  // the timers of the last half minute held tens of megabytes of replies already handed on.
+  void _settle(MediaRead read) {
+    read._timer?.cancel();
+    read._timer = null;
+    read._bytes = null;
+  }
+
   void _abort(MediaRead read, MediaReadException error) {
     if (read._done.isCompleted) return;
+    _settle(read);
     _waiting.removeWhere((waiting) => identical(waiting, read));
     _waitingOnLink.removeWhere((waiting) => identical(waiting, read));
     if (identical(_active[read.id], read)) {
@@ -301,6 +314,7 @@ class MediaReader {
   }
 
   void _finish(MediaRead read, {MediaReply? reply, MediaReadException? error}) {
+    _settle(read);
     if (identical(_active[read.id], read)) _release(read.id);
     if (reply != null) _usedReads++;
     _idleIfDone();
@@ -378,6 +392,7 @@ class MediaReader {
     _waiting.clear();
     _waitingOnLink.clear();
     for (final read in all) {
+      _settle(read);
       if (!read._done.isCompleted) read._done.completeError(MediaReadException('closed', reason));
     }
   }

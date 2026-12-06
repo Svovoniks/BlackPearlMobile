@@ -117,6 +117,18 @@ void main() {
       reader.close();
     });
 
+    test('a read that finished keeps neither its reply nor a timer', () async {
+      final reader = MediaReader(send: (_) {}, timeout: const Duration(milliseconds: 50));
+      final read = reader.read('file/a', 0, 10);
+      reader.onBinary(frame(read.id, 0, 10, 100, List.filled(10, 1)));
+      expect((await read.future).bytes, List.filled(10, 1));
+      // Its timer is gone with it: nothing fires later, and nothing fails a read that already ended.
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      final slow = reader.read('file/a', 10, 10);
+      await expectLater(slow.future, throwsA(isA<MediaReadException>().having((e) => e.code, 'code', 'timeout')));
+      reader.close();
+    });
+
     test('a media link that carries less gets fewer of the reads', () {
       var now = DateTime(2026);
       withClock(Clock(() => now), () {
@@ -478,6 +490,54 @@ void main() {
         pc.release('stream/s1/3');
         await settle();
         expect(proxy.hasPiece(uri, 3), isFalse);
+      });
+
+      for (final links in [0, 2]) {
+        test('a player that hangs up before a piece starts arriving gets the next piece it asks for ($links media links)', () async {
+          final pc = FakePc(pieces())..hold('stream/s1/5');
+          for (var number = 1; number <= links; number++) {
+            pc.addLink(number);
+          }
+          final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000);
+          addTearDown(proxy.dispose);
+          final uri = await proxy.open(stream);
+          // The PC is still converting piece 5: the player asks for it, then seeks on before any of it came.
+          final socket = await Socket.connect(InternetAddress.loopbackIPv4, uri.port);
+          socket.write('GET ${uri.resolve('p/5.ts').path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+          await settle();
+          expect(pc.reads('stream/s1/5'), isNotEmpty);
+          socket.destroy();
+          await settle();
+          // The piece it left no longer comes first: the one it asks for now is read, and the reads of the other, which
+          // the PC still holds, are canceled.
+          final next = await get(uri.resolve('p/20.ts')).timeout(const Duration(seconds: 2));
+          expect(next.$3, pc.resources['stream/s1/20']);
+          final canceled = pc.sent.where((m) => m['type'] == 'cancel').map((m) => m['id']).toSet();
+          expect(pc.reads('stream/s1/5').map((m) => m['id']).toSet().difference(canceled), isEmpty);
+          await settle();
+          expect(proxy.hasPiece(uri, 24), isTrue);
+        });
+      }
+
+      test('a piece still being read answers a range, a range past its end, and a question about it without its bytes', () async {
+        final pc = FakePc(pieces())..hold('stream/s1/5');
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000, readAhead: 0);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        final piece = pc.resources['stream/s1/5']!;
+        final part = get(uri.resolve('p/5.ts'), range: 'bytes=200000-299999');
+        final beyond = get(uri.resolve('p/5.ts'), range: 'bytes=300005-');
+        final headRequest = http.openUrl('HEAD', uri.resolve('p/5.ts')).then((request) => request.close());
+        await settle();
+        pc.release('stream/s1/5');
+        final (status, headers, body) = await part;
+        expect((status, headers['content-range'], headers['content-length']), (206, 'bytes 200000-299999/300005', '100000'));
+        expect(body, piece.sublist(200000, 300000));
+        final (past, pastHeaders, _) = await beyond;
+        expect((past, pastHeaders['content-range']), (416, 'bytes */300005'));
+        final head = await headRequest;
+        expect((head.statusCode, head.headers.value('content-length'), head.headers.value('accept-ranges')), (200, '300005', 'bytes'));
+        expect(await head.fold<int>(0, (sum, chunk) => sum + chunk.length), 0);
       });
 
       test('a player about to open gets the first two at once, then the ones where it starts', () async {

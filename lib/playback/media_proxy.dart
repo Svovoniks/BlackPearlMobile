@@ -580,54 +580,60 @@ class MediaProxy {
   /// Answers a request for piece [index] of a conversion as it is read: its length comes with the first reply about it,
   /// and its bytes go to the player in order as they arrive.
   Future<void> _servePiece(HttpRequest request, String token, StreamInfo stream, int index, ContentType type) async {
-    final response = request.response;
-    // As in [_serve]: the response says when the player hangs up until the body starts, then its connection does.
-    var open = true, detached = false;
-    unawaited(response.done.then((_) => open = open && detached, onError: (_) => open = open && detached));
+    final method = request.method, header = request.headers.value(HttpHeaders.rangeHeader);
     final read = _pieceRead(token, stream, index);
     read.waiting++;
     _pump();
     Socket? socket;
+    var open = true;
+    final left = Completer<void>();
+    void hungUp() {
+      open = false;
+      if (!left.isCompleted) left.complete();
+    }
+
+    // The PC no longer has the stream, or the link stayed down: whoever plays asks for the stream again.
+    void lost() {
+      if (!read.lost) return;
+      if (_streams[token] == stream) _gone.add(token);
+      onLost?.call(stream);
+    }
+
     try {
+      // The player's connection, taken before anything is written: it says when the player hangs up, which an
+      // HttpResponse does only once its body is on its way. A player that seeks on while the PC is still converting the
+      // piece it asked for would otherwise count as waiting for it, and that piece is read ahead of every other.
+      final connection = socket = await request.response.detachSocket(writeHeaders: false);
+      connection.listen((_) {}, onDone: hungUp, onError: (Object _) => hungUp(), cancelOnError: true);
+      Future<void> answer(int status, String reason, Map<String, String> headers) {
+        final lines = [for (final MapEntry(:key, :value) in headers.entries) '$key: $value\r\n'].join();
+        connection.add(ascii.encode('HTTP/1.1 $status $reason\r\n${lines}Connection: close\r\n\r\n'));
+        return connection.flush();
+      }
+
       while (read.length == null && !read.done.isCompleted && open) {
-        await Future.any([read.changed, response.done.then((_) {}, onError: (_) {})]);
+        await Future.any([read.changed, left.future]);
       }
       if (!open) return;
       final length = read.length, bytes = read.bytes;
       if (length == null || bytes == null) {
-        // It couldn't be read: the PC no longer has the stream, or the link stayed down.
-        if (read.lost) {
-          if (_streams[token] == stream) _gone.add(token);
-          onLost?.call(stream);
-        }
-        response.statusCode = HttpStatus.badGateway;
-        await response.close();
+        lost();
+        await answer(HttpStatus.badGateway, 'Bad Gateway', {'Content-Length': '0'});
         return;
       }
-      final header = request.headers.value(HttpHeaders.rangeHeader);
       final range = _range(header, length);
       if (range == null) {
-        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
-        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$length');
-        await response.close();
+        await answer(HttpStatus.requestedRangeNotSatisfiable, 'Range Not Satisfiable', {'Content-Range': 'bytes */$length', 'Content-Length': '0'});
         return;
       }
       final (start, last) = range;
-      response.headers.contentType = type;
-      response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-      response.contentLength = max(0, last - start + 1);
-      if (header != null) {
-        response.statusCode = HttpStatus.partialContent;
-        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$last/$length');
-      }
-      if (request.method == 'HEAD' || last < start) {
-        await response.close();
-        return;
-      }
-      response.persistentConnection = false;
-      detached = true;
-      final connection = socket = await response.detachSocket();
-      connection.listen((_) {}, onDone: () => open = false, onError: (Object _) => open = false, cancelOnError: true);
+      await answer(header == null ? HttpStatus.ok : HttpStatus.partialContent, header == null ? 'OK' : 'Partial Content', {
+        'Content-Type': type.mimeType,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': '${max(0, last - start + 1)}',
+        if (header != null) 'Content-Range': 'bytes $start-$last/$length',
+      });
+      if (method == 'HEAD') return;
       var sent = start;
       while (sent <= last && open) {
         final ready = min(read.ready, last + 1);
@@ -640,13 +646,10 @@ class MediaProxy {
         }
         // The rest couldn't be read: the response ends short, and the player asks again.
         if (read.done.isCompleted) {
-          if (read.lost) {
-            if (_streams[token] == stream) _gone.add(token);
-            onLost?.call(stream);
-          }
+          lost();
           break;
         }
-        await read.changed;
+        await Future.any([read.changed, left.future]);
       }
     } catch (_) {
       // The player went away.
@@ -663,10 +666,6 @@ class MediaProxy {
           await socket.close();
         } catch (_) {}
         socket.destroy();
-      } else if (!detached) {
-        try {
-          await response.close();
-        } catch (_) {}
       }
     }
   }
