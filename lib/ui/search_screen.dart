@@ -48,6 +48,9 @@ class _SearchScreenState extends State<SearchScreen> {
   String? _titlesError;
   int _titlesAsked = 0;
 
+  /// The words [_titles] were found for.
+  String _titlesFor = '';
+
   RemoteLink get link => widget.link;
   String get _text => _query.text.trim();
   bool get _addOffered => canAddTitles(link);
@@ -185,6 +188,7 @@ class _SearchScreenState extends State<SearchScreen> {
       final warnings = answer['warnings'];
       setState(() {
         _titlesLoading = false;
+        _titlesFor = text;
         _titles = results is List ? results.map(TitleResult.fromJson).whereType<TitleResult>().toList() : const [];
         _warnings = warnings is List ? warnings.whereType<String>().toList() : const [];
       });
@@ -206,12 +210,27 @@ class _SearchScreenState extends State<SearchScreen> {
       return;
     }
     _focus.unfocus();
+    // The PC looks titles up one at a time for a phone: a search typed just before would stop the sheet's, and the sheet's
+    // would stop one still running, so the list waits for the sheet and searches again after it if it must.
+    _debounce?.cancel();
+    _titlesAsked++;
+    if (_titlesLoading) setState(() => _titlesLoading = false);
     final messenger = ScaffoldMessenger.maybeOf(context);
-    final entry = await showAddTitleSheet(context, link: link, result: result);
-    if (entry == null || !mounted) return;
+    final added = await showAddTitleSheet(context, link: link, result: result);
+    if (!mounted) return;
+    if (added == null) {
+      if (_titlesFor != _text) unawaited(_searchTitles());
+      return;
+    }
+    final (entry, already) = added;
     messenger
       ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text('Added ${entry.title} to the library on ${link.pcName}.'), duration: const Duration(seconds: 4)));
+      ..showSnackBar(
+        SnackBar(
+          content: Text(already ? '${entry.title} is in the library on ${link.pcName} already.' : 'Added ${entry.title} to the library on ${link.pcName}.'),
+          duration: const Duration(seconds: 4),
+        ),
+      );
     // The results learn it is in the library now.
     unawaited(_searchTitles());
     await _openEntry(entry);

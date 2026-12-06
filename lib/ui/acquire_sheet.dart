@@ -214,8 +214,11 @@ class _AcquireSheetState extends State<AcquireSheet> {
     if (plugin == null) return (false, '');
     if (!plugin.interactive) return (!_downloading, "${plugin.name} gets the video for you. It doesn't list releases first.");
     final results = _results;
-    // Until releases are listed, the list itself says what's happening.
+    // Until releases are listed, the list itself says what's happening; while changed options wait to reload them, the
+    // ticks are of releases the new options may not list.
     if (results == null || !results.releases) return (false, '');
+    if (_reload?.isActive ?? false) return (false, 'Updating releases…');
+    if (_options() == null) return (false, 'Enter a whole number for the episode offset.');
     final selected = _selected;
     if (selected.isEmpty) {
       return (false, results.picks.isEmpty ? _status : _movie ? 'Tick a release, or use Select best match.' : 'Tick releases, or use Select best matches.');
@@ -569,7 +572,7 @@ class _AcquireSheetState extends State<AcquireSheet> {
     for (final c in results.choices) {
       groups.putIfAbsent(c.code ?? '', () => []).add(c);
     }
-    final covered = {for (final c in results.choices) if (c.matches) _episodeNumber(c.episode, setup)};
+    final covered = {for (final c in results.choices) if (c.matches) _episodeNumber(c.episode ?? '', setup)};
     final waiting = setup.episodes.where((e) => !covered.contains(e.episode)).toList();
     final picks = results.picks.length;
     return [
@@ -628,11 +631,11 @@ class _AcquireSheetState extends State<AcquireSheet> {
     ];
   }
 
-  // A plugin gives the requested episode as S01E03, or as the episode's number alone.
-  static int? _episodeNumber(String? episode, AcquireSetup setup) {
-    if (episode == null) return null;
+  // A plugin gives the requested episode as S01E03, or as the episode's number alone. Another season's episode is none
+  // of the request's.
+  static int? _episodeNumber(String episode, AcquireSetup setup) {
     final code = RegExp(r'^[sS](\d+)[eE](\d+)').firstMatch(episode);
-    if (code != null) return int.parse(code.group(2)!);
+    if (code != null) return setup.season == null || int.parse(code.group(1)!) == setup.season ? int.parse(code.group(2)!) : null;
     return int.tryParse(episode.trim());
   }
 
@@ -641,7 +644,7 @@ class _AcquireSheetState extends State<AcquireSheet> {
     final title = setup.episodes.where((e) => e.episode == number).firstOrNull?.title;
     final known = number != null && setup.episodes.any((e) => e.episode == number);
     final label = number == null ? code : 'Episode $number';
-    return [label, ?title, if (number != null && !known) 'not requested'].join(' · ');
+    return [label, ?title, if (!known) 'not requested'].join(' · ');
   }
 
   Widget _footer(AcquirePlugin plugin, bool canDownload, String hint) {

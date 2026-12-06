@@ -7,7 +7,12 @@ import 'package:blackpearl_mobile/ui/theme.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-final _actions = LibraryActions(watchHere: (entry, {bool fromStart = false, queue}) async {}, playOnPc: (entry, {bool fromStart = false, queue}) async => null);
+// With a watched mark, as the app's own: a sheet that offered it on a placeholder would show it.
+final _actions = LibraryActions(
+  watchHere: (entry, {bool fromStart = false, queue}) async {},
+  playOnPc: (entry, {bool fromStart = false, queue}) async => null,
+  markWatched: (entry, watched, {String? level, int? season}) async => null,
+);
 
 Future<void> _phone(WidgetTester tester, Widget home) async {
   tester.view.physicalSize = const Size(1080, 2340);
@@ -74,7 +79,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Not on the PC yet · Missing · out since Mar 1, 2024'), findsOneWidget);
     expect(find.text('Play on phone'), findsNothing);
-    expect(find.text('Mark as watched'), findsNothing);
+    expect(find.text('Mark as watched'), findsNothing, reason: 'a missing film has nothing to have watched');
     await tester.tap(find.text('Acquire'));
     await tester.pumpAndSettle();
     expect(_asked(standIn, 'acquire-options').single, {'id': 'quiet', 'level': 'movie', 'season': null});

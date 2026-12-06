@@ -217,8 +217,9 @@ flutter run -d windows -a --preview=remote
 
 Screens: `remote`, `away`, `relay`, `cant-control`, `nothing`, `waiting`, `connecting`, `failed`, `removed`,
 `reconnecting`, `long`, the Remote tab's tracks sheet `tracks-audio`, `tracks-subtitles`, `tracks-locked` and
-`tracks-empty`, `pairing`, `pairing-error`, `chooser`, `settings`, and the update banner's `update-available`,
-`update-permission`, `update-downloading`, `update-ready` and `update-failed`. Release builds ignore the flag.
+`tracks-empty`, `pairing`, `pairing-error`, `chooser`, `settings`, a season with missing episodes and its Acquire sheet
+`missing`, Search on Add titles `add-title`, and the update banner's `update-available`, `update-permission`,
+`update-downloading`, `update-ready` and `update-failed`. Release builds ignore the flag.
 
 `--preview=loopback` runs the real app against a room server and a stand-in PC inside the same process: it pairs,
 sets up the WebRTC link with libdatachannel on both ends, and the stand-in answers commands with a made-up state.

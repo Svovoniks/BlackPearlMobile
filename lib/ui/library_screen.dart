@@ -2054,7 +2054,8 @@ class _TitleSheetState extends State<_TitleSheet> {
     final resume = entry.playable && !_watched && entry.positionMs >= 10000;
     final progress = _watched ? null : entry.withPlayback(positionMs: entry.positionMs, watched: false).progress;
     // A film or an episode (songs keep no marks); a PC from before phones could mark them doesn't offer it.
-    final canMark = widget.actions.markWatched != null && link.features.contains('mark-watched') && entry.kind != 'Music' &&
+    // A missing or upcoming episode or film has nothing to have watched yet.
+    final canMark = widget.actions.markWatched != null && link.features.contains('mark-watched') && entry.kind != 'Music' && !entry.placeholder &&
         (entry.level == 'movie' || entry.level == 'episode' || entry.playable);
     return SafeArea(
       top: false,

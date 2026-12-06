@@ -12,9 +12,9 @@ import 'theme.dart';
 
 /// Add titles' sheet: what the PC's Add title asks once a title is chosen. Its kind, and for a show the seasons whose
 /// episodes count as missing, whether new seasons join them, and how much was watched already. Answers the library entry
-/// to open: the title just added, or the one the library had already; null when closed first.
-Future<LibraryEntry?> showAddTitleSheet(BuildContext context, {required RemoteLink link, required TitleResult result}) =>
-    showModalBottomSheet<LibraryEntry>(
+/// to open, and whether the library had it already; null when closed first.
+Future<(LibraryEntry, bool)?> showAddTitleSheet(BuildContext context, {required RemoteLink link, required TitleResult result}) =>
+    showModalBottomSheet<(LibraryEntry, bool)>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
@@ -93,7 +93,7 @@ class _AddTitleSheetState extends State<AddTitleSheet> {
         });
         return;
       }
-      Navigator.of(context).pop(entry);
+      Navigator.of(context).pop((entry, answer['already'] == true));
     } on RemoteRequestException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -289,7 +289,7 @@ class _AddTitleSheetState extends State<AddTitleSheet> {
         child: Pebble(
           lit: true,
           height: 54,
-          onTap: () => Navigator.of(context).pop(details.existing),
+          onTap: () => Navigator.of(context).pop((details.existing!, true)),
           child: const Text('Open it', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
         ),
       );
