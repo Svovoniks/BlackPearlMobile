@@ -125,7 +125,9 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
     int Function()? now,
   }) : _createPlayer = createPlayer ?? _defaultPlayer,
        _now = now ?? _steady {
-    this.proxy = proxy ?? MediaProxy(reader: () => link.media, onLost: (_) => _lost());
+    // No pieces read ahead: the sound moves with the PC's player, and what was read ahead for the place it left would
+    // still be on its way when the sound of the new place is wanted.
+    this.proxy = proxy ?? MediaProxy(reader: () => link.media, onLost: (_) => _lost(), readAhead: 0);
     _pushes = link.pushes.listen(_pushed);
     link.addListener(_linkChanged);
     _wasConnected = link.status.isConnected;

@@ -12,10 +12,25 @@ import '../protocol/library.dart';
 /// over the media channel. The player asks for byte ranges as it would of any web server; the proxy keeps a few reads
 /// ahead in flight so the link stays busy.
 ///
+/// A conversion's pieces are read whole, the ones after the piece the player asked for ahead of it ([readAhead]): the
+/// player asks for one piece at a time, and away from home every question takes a round trip that can last a second,
+/// so reading only what it asked for left the link idle most of the time.
+///
 /// A link that drops mid-video is waited for: [reader] gives the current connection's reader, and a read that fails
 /// because the link closed is tried again on the next one.
 class MediaProxy {
-  MediaProxy({required this.reader, this.chunk = 262144, this.ahead = 6, this.reconnectWait = const Duration(seconds: 45), this.onLost, this.beforeRead, this.pieceBudget = 32 << 20});
+  MediaProxy({
+    required this.reader,
+    this.chunk = 262144,
+    this.ahead = 6,
+    this.linkChunk = 65536,
+    this.linkAhead = 4,
+    this.reconnectWait = const Duration(seconds: 45),
+    this.onLost,
+    this.beforeRead,
+    this.pieceBudget = 32 << 20,
+    this.readAhead = 4,
+  });
 
   final MediaReader? Function() reader;
 
@@ -29,14 +44,26 @@ class MediaProxy {
   final int chunk;
   final int ahead;
 
-  // Reads kept in flight: [ahead], or two for each media link when there are more (PHONE-REMOTE.md, "Media links"), so
-  // every one of them is busy.
-  int get _ahead => max(ahead, (reader()?.lanes ?? 1) * 2);
+  /// Over media links (PHONE-REMOTE.md, "Media links"), away from home: how long a read is at most, and how many are in
+  /// flight for each media link. The PC answers each link's reads in order and the player gets the video in order, so
+  /// with long reads it waited for the slowest link's whole read each time, and all that was in flight (2 MiB, several
+  /// seconds of a slow route) still arrived after a seek, ahead of what the player then asked for. Short reads, and more
+  /// of them, keep each link as busy with half as much on its way.
+  final int linkChunk;
+  final int linkAhead;
+
+  // How long a read is, and how many are kept in flight, so that every channel reads go out on is busy.
+  int get _links => reader()?.mediaLinks ?? 0;
+  int get _chunk => _links > 0 ? min(chunk, linkChunk) : chunk;
+  int get _ahead => _links > 0 ? _links * linkAhead : ahead;
   final Duration reconnectWait;
 
-  /// How many bytes of a conversion's pieces are kept whole ([prefetch], and pieces the player read whole), most recent
-  /// first.
+  /// How many bytes of a conversion's pieces are kept whole ([prefetch], pieces read ahead of the player and pieces it
+  /// read), most recent first.
   final int pieceBudget;
+
+  /// How many pieces of a conversion past the one the player asked for last are read ahead of it; 0 reads none.
+  final int readAhead;
 
   HttpServer? _server;
   final Map<String, StreamInfo> _streams = {};
@@ -44,7 +71,16 @@ class MediaProxy {
   // Whole pieces by resource (`stream/<id>/<piece>`), the least recently used first; and the ones being read whole.
   final LinkedHashMap<String, Uint8List> _pieces = LinkedHashMap();
   int _pieceBytes = 0;
-  final Map<String, Future<Uint8List?>> _fetching = {};
+  final Map<String, _PieceRead> _reading = {};
+
+  // By conversion (its stream id): the piece its player asked for last, which the pieces read ahead follow, and the
+  // length of the piece learned last, which says how much of the next one to ask for before its own length is known.
+  final Map<String, int> _playerAt = {};
+  final Map<String, int> _lastLength = {};
+
+  // By address token: the piece a player about to open the conversion starts at ([startingAt]), until it asks for a
+  // piece past the first two, which libmpv reads wherever it opens.
+  final Map<String, int> _startsAt = {};
 
   // Streams (by address token) the PC said it no longer has: the player asking again, as libmpv does for a piece many
   // times a second, is answered here rather than over the link.
@@ -73,13 +109,22 @@ class MediaProxy {
   /// Forgets a stream the player no longer plays, and the pieces kept of it.
   void close(Uri address) {
     final parts = address.pathSegments;
-    if (parts.length >= 2) _gone.remove(parts[1]);
+    if (parts.length >= 2) {
+      _gone.remove(parts[1]);
+      _startsAt.remove(parts[1]);
+    }
     final stream = parts.length >= 2 ? _streams.remove(parts[1]) : null;
     if (stream == null || !stream.hls || _streams.values.any((other) => other.streamId == stream.streamId)) return;
     final prefix = 'stream/${stream.streamId}/';
     for (final resource in _pieces.keys.where((key) => key.startsWith(prefix)).toList()) {
       _pieceBytes -= _pieces.remove(resource)!.length;
     }
+    for (final read in _reading.values.where((read) => read.resource.startsWith(prefix)).toList()) {
+      _drop(read);
+    }
+    _playerAt.remove(stream.streamId);
+    _lastLength.remove(stream.streamId);
+    _pump();
   }
 
   /// Reads piece [index] of the conversion the player opens at [address] whole, ahead of the player, so the player gets
@@ -92,10 +137,30 @@ class MediaProxy {
     if (stream == null || !stream.hls || index < 0 || index >= stream.segments) return false;
     final resource = _pieceResource(stream, index);
     if (_pieces.containsKey(resource)) return true;
-    final reading = _fetching[resource] ??= _readPiece(resource, () => _streams.containsKey(token)).whenComplete(() {
-      _fetching.remove(resource);
-    });
-    return await reading != null;
+    // Without a link it gives up at once rather than waiting for one: the player reads it itself then.
+    if (!_reading.containsKey(resource) && reader() == null) return false;
+    final read = _pieceRead(token, stream, index)..asked = true;
+    _pump();
+    return await read.done.future != null;
+  }
+
+  /// The player is about to open the conversion at [address] at [positionMs]: its first pieces are read at once, without
+  /// waiting for the player to ask. libmpv reads the first two pieces wherever it opens, and then the one it starts at;
+  /// read one after the other, each took a round trip to the PC before its first byte.
+  void startingAt(Uri address, int positionMs) {
+    final parts = address.pathSegments;
+    final token = parts.length >= 2 ? parts[1] : '';
+    final stream = _streams[token];
+    if (stream == null || !stream.hls || stream.segments < 1 || reader() == null) return;
+    final piece = stream.segmentMs <= 0 ? 0 : (positionMs ~/ stream.segmentMs).clamp(0, stream.segments - 1);
+    if (piece < 2) {
+      _startsAt.remove(token);
+      _follow(token, stream, 0, first: true);
+    } else {
+      _startsAt[token] = piece;
+      _learn(token, stream);
+    }
+    _pump();
   }
 
   /// Whether piece [index] of the conversion at [address] is here whole.
@@ -107,42 +172,222 @@ class MediaProxy {
 
   static String _pieceResource(StreamInfo stream, int index) => 'stream/${stream.streamId}/$index';
 
-  // A piece read whole, a few reads at a time, past a PC still converting it. Without a link it gives up at once rather
-  // than waiting for one: the player reads it itself then.
-  Future<Uint8List?> _readPiece(String resource, bool Function() wanted) async {
-    if (reader() == null) return null;
-    final live = <MediaRead>{};
-    var lost = false;
-    try {
-      final first = await _read(resource, 0, chunk, wanted, live, () => lost = true);
-      final length = first.resourceLength;
-      if (length <= 0 || length > 64 << 20) return null;
-      final bytes = Uint8List(length);
-      bytes.setRange(0, first.bytes.length, first.bytes);
-      var next = first.bytes.length;
-      Future<void> readFrom(int at) async {
-        final reply = await _read(resource, at, min(chunk, length - at), wanted, live, () => lost = true);
-        if (reply.bytes.length != min(chunk, length - at)) throw const MediaReadException('short', 'The PC sent less than asked.');
-        bytes.setRange(at, at + reply.bytes.length, reply.bytes);
-      }
-      while (next < length) {
-        final batch = <Future<void>>[];
-        for (; next < length && batch.length < _ahead; next += chunk) {
-          batch.add(readFrom(next));
+  // ---- Whole pieces of a conversion ----
+  //
+  // [_ahead] reads are in flight at most, over all the pieces being read: for the piece the player waits for first,
+  // then those [prefetch] asked for, then the ones read ahead of the player, each in the order of the video.
+  //
+  // A piece's length comes with the first reply about it, and the PC holds a read of a piece it hasn't converted yet for
+  // up to 5 seconds before it says so. It answers each channel's reads in the order they were asked, so whatever is
+  // asked after such a read on the same channel waits as long. Hence:
+  //
+  // - A piece the player waits for is read before its length is known, for as much as the last piece was long
+  //   ([_guess]), so it doesn't take a round trip to the PC for its length and then another for the rest of it; a read
+  //   past its end comes back empty. One piece at a time is read that way.
+  // - With media links open, the length of any other piece is asked with a read of one byte on the link's own channel,
+  //   which carries no video then, and the piece is read once it is known: so the reads on media links are all for
+  //   pieces the PC has, and none of them waits behind one it hasn't.
+  // - Without media links, the others wait their turn: each is read as the first kind once the length of the one
+  //   before it in the order above is known.
+
+  _PieceRead _pieceRead(String token, StreamInfo stream, int index) {
+    final resource = _pieceResource(stream, index);
+    return _reading[resource] ??= _PieceRead(token, stream, index, resource);
+  }
+
+  bool _here(StreamInfo stream, int index) => _pieces.containsKey(_pieceResource(stream, index));
+
+  /// The player asked for piece [index] of [stream]: the pieces after it are read ahead, and those read ahead for where
+  /// it was before are let go.
+  void _playerAsked(String token, StreamInfo stream, int index) {
+    final start = _startsAt[token];
+    if (start != null && index < 2) {
+      // libmpv learning what the conversion holds: what is read ahead waits where the video starts ([startingAt]).
+      _learn(token, stream);
+      return;
+    }
+    _startsAt.remove(token);
+    _follow(token, stream, index);
+  }
+
+  // The first two pieces, which libmpv reads wherever it opens; once the PC has them, the pieces the video starts at
+  // follow ([_learned]). Asking for those at once would have the PC convert there first and here after.
+  void _learn(String token, StreamInfo stream) {
+    for (var index = 0; index < 2 && index < stream.segments; index++) {
+      if (!_here(stream, index)) _pieceRead(token, stream, index).first = true;
+    }
+    _learned(token, stream);
+  }
+
+  void _learned(String token, StreamInfo stream) {
+    final start = _startsAt[token];
+    if (start == null || _playerAt[stream.streamId] == start) return;
+    for (var index = 0; index < 2 && index < stream.segments; index++) {
+      if (!_here(stream, index) && _reading[_pieceResource(stream, index)]?.length == null) return;
+    }
+    _follow(token, stream, start, first: true);
+  }
+
+  // Reads the pieces after [index] ahead. [first]: and [index] itself, for a player that hasn't asked for anything yet;
+  // otherwise the player asked for [index], and what was read ahead for where it was before is let go.
+  void _follow(String token, StreamInfo stream, int index, {bool first = false}) {
+    final id = stream.streamId;
+    if (id == null) return;
+    _playerAt[id] = index;
+    final prefix = 'stream/$id/';
+    for (final read in first ? const <_PieceRead>[] : _reading.values.where((read) => read.resource.startsWith(prefix)).toList()) {
+      // One more than is read ahead: the player asks for the next piece while it still reads this one, and not always in
+      // order.
+      if (!read.asked && read.waiting == 0 && (read.index < index || read.index > index + readAhead + 1)) _drop(read);
+    }
+    if (first && !_here(stream, index)) _pieceRead(token, stream, index).first = true;
+    for (var next = index + 1; next <= index + readAhead && next < stream.segments; next++) {
+      if (!_here(stream, next)) _pieceRead(token, stream, next);
+    }
+  }
+
+  // How much of a piece is asked for before its length is known: as much as the last piece was long, in whole reads,
+  // and half of what may be in flight at most, as a read past its end is a place another piece's read could have had.
+  int _guess(_PieceRead read) {
+    final chunk = _chunk, most = max(1, _ahead ~/ 2) * chunk;
+    final last = _lastLength[read.stream.streamId];
+    return last == null ? most : min(most, max(1, (last + chunk - 1) ~/ chunk) * chunk);
+  }
+
+  void _pump() {
+    var free = _ahead - _reading.values.fold<int>(0, (sum, read) => sum + read.inFlight);
+    if (free <= 0) return;
+    int rank(_PieceRead read) => read.waited ? 0 : (read.asked ? 1 : 2);
+    final order = _reading.values.toList()..sort((a, b) => rank(a) != rank(b) ? rank(a) - rank(b) : a.index - b.index);
+    final links = _links > 0;
+    // The piece read before its length is known.
+    _PieceRead? unknown;
+    for (final read in order) {
+      if (read.done.isCompleted) continue;
+      var most = read.length ?? 0;
+      if (read.length == null) {
+        // Its turn: no other piece is read before its length is known, or only the first piece while this is the
+        // second: the PC converts those two together when it starts, so the second one's first read goes out with the
+        // first one's.
+        final turn = unknown == null || (read.index == 1 && unknown.index == 0 && read.stream.streamId == unknown.stream.streamId);
+        if (!turn || (links && !read.waited)) {
+          if (links && !read.measuring) _measure(read);
+          continue;
         }
-        await Future.wait(batch);
+        most = unknown == null ? _guess(read) : _chunk;
+        unknown ??= read;
       }
-      if (!wanted() || lost) return null;
-      _keepPiece(resource, bytes);
-      return bytes;
-    } catch (_) {
-      return null;
-    } finally {
-      for (final read in live.toList()) {
-        read.cancel();
+      while (free > 0 && read.next < most) {
+        _ask(read);
+        free--;
       }
     }
   }
+
+  // Asks how long a piece is, with a read of its first byte on the link's own channel.
+  void _measure(_PieceRead read) {
+    read.measuring = true;
+    unawaited(
+      _read(read.resource, 0, 1, () => !read.done.isCompleted && read.length == null, read.live, () => read.lost = true, onLink: true).then(
+        (reply) {
+          read.measuring = false;
+          if (read.done.isCompleted || read.length != null) return;
+          if (_known(read, reply.resourceLength)) _pump();
+        },
+        onError: (Object _) {
+          read.measuring = false;
+          // Its length came with a read of it meanwhile, which made this one not wanted; otherwise it can't be read.
+          if (read.length == null) _end(read, null);
+        },
+      ),
+    );
+  }
+
+  // The first reply about a piece says how long it is. False when that can't be a piece, which ends its read.
+  bool _known(_PieceRead read, int total) {
+    if (total < 0 || total > 64 << 20) {
+      _end(read, null);
+      return false;
+    }
+    read.length = total;
+    read.bytes = Uint8List(total);
+    if (read.stream.streamId case final id?) _lastLength[id] = total;
+    if (total == 0) {
+      _end(read, read.bytes);
+      return false;
+    }
+    read.moved();
+    _learned(read.token, read.stream);
+    return true;
+  }
+
+  void _ask(_PieceRead read) {
+    final at = read.next, length = read.length;
+    final size = length == null ? _chunk : min(_chunk, length - at);
+    read.next = at + size;
+    read.inFlight++;
+    unawaited(
+      _read(read.resource, at, size, () => !read.done.isCompleted, read.live, () => read.lost = true).then(
+        (reply) {
+          read.inFlight--;
+          _arrived(read, at, size, reply);
+        },
+        onError: (Object _) {
+          read.inFlight--;
+          _end(read, null);
+        },
+      ),
+    );
+  }
+
+  void _arrived(_PieceRead read, int at, int size, MediaReply reply) {
+    if (read.done.isCompleted) return;
+    final total = reply.resourceLength;
+    if (read.bytes == null && !_known(read, total)) return;
+    final bytes = read.bytes!;
+    final got = reply.bytes.length;
+    // A read that began past the end is empty; any other brings what it asked for, less at the end.
+    if (total != bytes.length || got != (min(at + size, total) - at).clamp(0, size)) {
+      _end(read, null);
+      return;
+    }
+    if (got > 0) {
+      bytes.setRange(at, at + got, reply.bytes);
+      read.parts[at] = got;
+      for (var part = read.parts.remove(read.ready); part != null; part = read.parts.remove(read.ready)) {
+        read.ready += part;
+      }
+    }
+    if (read.ready >= total) {
+      _end(read, bytes);
+    } else {
+      read.moved();
+      _pump();
+    }
+  }
+
+  // The piece is here whole ([bytes]), or couldn't be read.
+  void _end(_PieceRead read, Uint8List? bytes) {
+    if (read.done.isCompleted) return;
+    if (identical(_reading[read.resource], read)) _reading.remove(read.resource);
+    if (bytes != null) _keepPiece(read.resource, bytes);
+    read.done.complete(bytes);
+    for (final live in read.live.toList()) {
+      live.cancel();
+    }
+    read.moved();
+    // The PC no longer has the conversion: the pieces of it read ahead would only fail one after the other.
+    if (bytes == null && read.lost) {
+      final prefix = 'stream/${read.stream.streamId}/';
+      for (final other in _reading.values.where((other) => other.waiting == 0 && other.resource.startsWith(prefix)).toList()) {
+        _end(other, null);
+      }
+    }
+    _pump();
+  }
+
+  // Nobody needs the piece any more.
+  void _drop(_PieceRead read) => _end(read, null);
 
   void _keepPiece(String resource, Uint8List bytes) {
     final old = _pieces.remove(resource);
@@ -165,7 +410,13 @@ class MediaProxy {
     _streams.clear();
     _pieces.clear();
     _gone.clear();
+    _startsAt.clear();
+    _playerAt.clear();
+    _lastLength.clear();
     _pieceBytes = 0;
+    for (final read in _reading.values.toList()) {
+      _drop(read);
+    }
     await _server?.close(force: true);
     _server = null;
   }
@@ -202,15 +453,16 @@ class MediaProxy {
           await response.close();
           return;
         }
-        final resource = _pieceResource(stream, index);
         final type = ContentType('video', 'mp2t');
-        // A piece read ahead is answered from here; one still being read ahead is waited for rather than read twice.
-        final kept = _keptPiece(resource) ?? await _fetching[resource];
+        _playerAsked(parts[1], stream, index);
+        // A piece read ahead is answered from here; one still being read is given as it arrives.
+        final kept = _keptPiece(_pieceResource(stream, index));
         if (kept != null) {
+          _pump();
           await _serveBytes(request, kept, type);
           return;
         }
-        await _serve(request, stream, resource, null, type, keep: true, token: parts[1]);
+        await _servePiece(request, parts[1], stream, index, type);
         return;
       }
       if (!stream.hls && parts[2].startsWith('video')) {
@@ -247,7 +499,7 @@ class MediaProxy {
   }
 
   /// One read, waiting out a piece still converting and a link that drops.
-  Future<MediaReply> _read(String resource, int offset, int count, bool Function() wanted, Set<MediaRead> live, void Function() lost) async {
+  Future<MediaReply> _read(String resource, int offset, int count, bool Function() wanted, Set<MediaRead> live, void Function() lost, {bool onLink = false}) async {
     final deadline = DateTime.now().add(reconnectWait);
     var busyTries = 0;
     while (true) {
@@ -263,7 +515,7 @@ class MediaProxy {
       }
       await beforeRead?.call();
       if (!wanted()) throw const MediaReadException('closed', 'The connection to the PC closed.');
-      final read = current.read(resource, offset, count);
+      final read = current.read(resource, offset, count, onLink: onLink);
       live.add(read);
       try {
         return await read.future;
@@ -325,9 +577,102 @@ class MediaProxy {
     } catch (_) {}
   }
 
-  /// Answers a request for [resource], whose length is [knownLength] or learned from the first read. [keep]: a piece
-  /// the player reads whole is kept, so the player opening the stream again there gets it at once.
-  Future<void> _serve(HttpRequest request, StreamInfo stream, String resource, int? knownLength, ContentType type, {bool keep = false, String? token}) async {
+  /// Answers a request for piece [index] of a conversion as it is read: its length comes with the first reply about it,
+  /// and its bytes go to the player in order as they arrive.
+  Future<void> _servePiece(HttpRequest request, String token, StreamInfo stream, int index, ContentType type) async {
+    final response = request.response;
+    // As in [_serve]: the response says when the player hangs up until the body starts, then its connection does.
+    var open = true, detached = false;
+    unawaited(response.done.then((_) => open = open && detached, onError: (_) => open = open && detached));
+    final read = _pieceRead(token, stream, index);
+    read.waiting++;
+    _pump();
+    Socket? socket;
+    try {
+      while (read.length == null && !read.done.isCompleted && open) {
+        await Future.any([read.changed, response.done.then((_) {}, onError: (_) {})]);
+      }
+      if (!open) return;
+      final length = read.length, bytes = read.bytes;
+      if (length == null || bytes == null) {
+        // It couldn't be read: the PC no longer has the stream, or the link stayed down.
+        if (read.lost) {
+          if (_streams[token] == stream) _gone.add(token);
+          onLost?.call(stream);
+        }
+        response.statusCode = HttpStatus.badGateway;
+        await response.close();
+        return;
+      }
+      final header = request.headers.value(HttpHeaders.rangeHeader);
+      final range = _range(header, length);
+      if (range == null) {
+        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$length');
+        await response.close();
+        return;
+      }
+      final (start, last) = range;
+      response.headers.contentType = type;
+      response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      response.contentLength = max(0, last - start + 1);
+      if (header != null) {
+        response.statusCode = HttpStatus.partialContent;
+        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$last/$length');
+      }
+      if (request.method == 'HEAD' || last < start) {
+        await response.close();
+        return;
+      }
+      response.persistentConnection = false;
+      detached = true;
+      final connection = socket = await response.detachSocket();
+      connection.listen((_) {}, onDone: () => open = false, onError: (Object _) => open = false, cancelOnError: true);
+      var sent = start;
+      while (sent <= last && open) {
+        final ready = min(read.ready, last + 1);
+        if (ready > sent) {
+          connection.add(Uint8List.sublistView(bytes, sent, ready));
+          servedBytes += ready - sent;
+          sent = ready;
+          await connection.flush();
+          continue;
+        }
+        // The rest couldn't be read: the response ends short, and the player asks again.
+        if (read.done.isCompleted) {
+          if (read.lost) {
+            if (_streams[token] == stream) _gone.add(token);
+            onLost?.call(stream);
+          }
+          break;
+        }
+        await read.changed;
+      }
+    } catch (_) {
+      // The player went away.
+    } finally {
+      read.waiting--;
+      // A piece the player hung up on is read on only while it is one of those read ahead of where the player is, or
+      // one it is about to ask for again.
+      final at = _playerAt[stream.streamId];
+      if (!read.waited && !read.asked && !read.done.isCompleted && (at == null || read.index < at || read.index > at + readAhead + 1)) {
+        _drop(read);
+      }
+      if (socket != null) {
+        try {
+          await socket.close();
+        } catch (_) {}
+        socket.destroy();
+      } else if (!detached) {
+        try {
+          await response.close();
+        } catch (_) {}
+      }
+    }
+  }
+
+  /// Answers a request for the range it asks for of [resource], a file [length] bytes long.
+  Future<void> _serve(HttpRequest request, StreamInfo stream, String resource, int length, ContentType type, {String? token}) async {
     final response = request.response;
     // Until the body starts, the response says when the player hangs up; then its connection does (below). Detaching
     // the connection completes the response, which then says nothing more.
@@ -348,21 +693,12 @@ class MediaProxy {
       final first = match.group(1)!, last = match.group(2)!;
       if (first.isEmpty && last.isNotEmpty) {
         // The last N bytes.
-        final length = knownLength ?? (await _read(resource, 0, 1, wanted, live, lost)).resourceLength;
         start = max(0, length - int.parse(last));
-        knownLength = length;
       } else {
         start = int.tryParse(first) ?? 0;
         end = last.isEmpty ? null : int.tryParse(last);
       }
     }
-    // The first chunk tells a piece's length when it isn't known.
-    MediaReply? first;
-    if (knownLength == null) {
-      first = await _read(resource, start, chunk, wanted, live, lost);
-      knownLength = first.resourceLength;
-    }
-    final length = knownLength;
     if (start >= length && length > 0) {
       response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
       response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$length');
@@ -403,18 +739,12 @@ class MediaProxy {
       return;
     }
     socket.listen((_) {}, onDone: () => open = false, onError: (Object _) => open = false, cancelOnError: true);
-    // A piece read whole from its start is kept.
-    final whole = keep && start == 0 && last == length - 1 && length <= pieceBudget ? BytesBuilder(copy: false) : null;
     // Reads in order, a few ahead; each is written once the ones before it are.
     final pending = <Future<MediaReply>>[];
     var next = start;
-    if (first != null) {
-      pending.add(Future.value(first));
-      next = start + first.bytes.length;
-    }
     void fill() {
       while (pending.length < _ahead && next <= last && open) {
-        final size = min(chunk, last - next + 1);
+        final size = min(_chunk, last - next + 1);
         final at = next;
         final read = _read(resource, at, size, wanted, live, lost);
         read.ignore();
@@ -432,13 +762,11 @@ class MediaProxy {
         if (bytes.isEmpty) break;
         if (written + bytes.length > count) bytes = Uint8List.sublistView(bytes, 0, count - written);
         socket.add(bytes);
-        whole?.add(bytes);
         written += bytes.length;
         servedBytes += bytes.length;
         fill();
         await socket.flush();
       }
-      if (whole != null && written == count && whole.length == length) _keepPiece(resource, whole.takeBytes());
     } catch (_) {
       // The player went away, or the PC couldn't send: end the response; the player asks again.
     } finally {
@@ -451,5 +779,48 @@ class MediaProxy {
       } catch (_) {}
       socket.destroy();
     }
+  }
+}
+
+// A piece of a conversion being read whole (see [MediaProxy._pump]).
+class _PieceRead {
+  _PieceRead(this.token, this.stream, this.index, this.resource);
+
+  // The address it was first read for, its conversion, and its place in it.
+  final String token;
+  final StreamInfo stream;
+  final int index;
+  final String resource;
+
+  // How many of the player's requests wait for it; the player is about to ask for it ([MediaProxy.startingAt]); and
+  // [MediaProxy.prefetch] asked for it, so it is read whatever the player asks for meanwhile.
+  int waiting = 0;
+  bool first = false, asked = false;
+  bool get waited => waiting > 0 || first;
+
+  // Its length is being asked on the link's own channel.
+  bool measuring = false;
+
+  // Its length and bytes, from the first reply about it; where the next read of it starts; how many are in flight; how
+  // much of it is here in order from its start; and the replies that arrived past that, by where they start.
+  int? length;
+  Uint8List? bytes;
+  int next = 0, inFlight = 0, ready = 0;
+  final Map<int, int> parts = {};
+  final Set<MediaRead> live = {};
+
+  // A read of it failed because the PC no longer has the stream, or the link stayed down.
+  bool lost = false;
+
+  // Its bytes once it is here whole, or null when it couldn't be read or nobody needs it any more.
+  final Completer<Uint8List?> done = Completer();
+
+  // Completes when more of it is here, its length is known, or it ended.
+  Completer<void> _changed = Completer();
+  Future<void> get changed => _changed.future;
+  void moved() {
+    final was = _changed;
+    _changed = Completer();
+    was.complete();
   }
 }

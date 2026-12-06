@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:blackpearl_mobile/connection/media_channel.dart';
 import 'package:blackpearl_mobile/playback/media_proxy.dart';
 import 'package:blackpearl_mobile/protocol/library.dart';
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fake_pc.dart';
@@ -89,6 +90,73 @@ void main() {
       expect(jsonDecode(main.single)['offset'], 10);
       reader.onBinary(frame(second.id, 0, 10, 100, List.filled(10, 3)));
       expect((await second.future).bytes, List.filled(10, 3));
+    });
+
+    test("a read for the link's own channel goes out there while media links are open", () {
+      final main = <String>[], one = <String>[];
+      final reader = MediaReader(send: main.add, window: 2);
+      expect(reader.mediaLinks, 0);
+      reader.addLane(1, one.add);
+      expect(reader.mediaLinks, 1);
+      final video = reader.read('stream/s/3', 0, 100), length = reader.read('stream/s/4', 0, 1, onLink: true);
+      expect(jsonDecode(one.single)['resource'], 'stream/s/3');
+      expect(jsonDecode(main.single), {'type': 'read', 'id': length.id, 'resource': 'stream/s/4', 'offset': 0, 'count': 1});
+      // Each channel has its own places: the link's own takes [window] of these, however busy the media links are.
+      final more = [for (var i = 0; i < 3; i++) reader.read('stream/s/${5 + i}', 0, 1, onLink: true)];
+      expect(main, hasLength(2));
+      reader.onBinary(frame(length.id, 0, 1, 500, [7]));
+      expect(main, hasLength(3));
+      // Its cancel goes out there too, and a closed reader fails it.
+      more.last.cancel();
+      expect(main, hasLength(3), reason: 'it was still waiting: the PC never heard of it');
+      more.first.cancel();
+      expect(jsonDecode(main.last), {'type': 'cancel', 'id': more.first.id});
+      for (final read in [video, length, ...more]) {
+        read.future.ignore();
+      }
+      reader.close();
+    });
+
+    test('a media link that carries less gets fewer of the reads', () {
+      var now = DateTime(2026);
+      withClock(Clock(() => now), () {
+        final one = <String>[], two = <String>[];
+        final reader = MediaReader(send: (_) {}, window: 8);
+        reader.addLane(1, one.add);
+        reader.addLane(2, two.add);
+        // One read each, while nothing is known of either.
+        final fast = reader.read('file/a', 0, 64000), slow = reader.read('file/a', 64000, 64000);
+        expect((one.length, two.length), (1, 1));
+        // The first arrives in a second, the second takes eight: frames of one reply, a steady time apart.
+        void arrive(MediaRead read, int frames, Duration apart) {
+          final size = 64000 ~/ frames;
+          for (var i = 0; i < frames; i++) {
+            if (i > 0) now = now.add(apart);
+            reader.onBinary(frame(read.id, i * size, 64000, 1 << 20, List.filled(size, 1)));
+          }
+        }
+
+        arrive(fast, 8, const Duration(milliseconds: 125));
+        arrive(slow, 8, const Duration(seconds: 1));
+        // The next ones go where they would arrive soonest: mostly on the fast one, some on the slow one once the fast
+        // one has enough waiting.
+        final next = [for (var i = 0; i < 9; i++) reader.read('file/a', 128000 + i * 64000, 64000)];
+        expect(one.length - 1, greaterThan(two.length - 1));
+        expect(one.length - 1, 8, reason: 'eight on the one eight times as fast');
+        expect(two.length - 1, 1);
+        // A media link not heard from for a while is tried again as if it were the fastest.
+        now = now.add(const Duration(seconds: 20));
+        for (final read in next) {
+          read.future.ignore();
+          read.cancel();
+        }
+        final again = [reader.read('file/a', 0, 64000), reader.read('file/a', 64000, 64000)];
+        expect((one.where((s) => s.contains('"read"')).length, two.where((s) => s.contains('"read"')).length), (10, 3));
+        for (final read in again) {
+          read.future.ignore();
+        }
+        reader.close();
+      });
     });
 
     test('a canceled read tells the PC and frees its place', () {
@@ -247,7 +315,7 @@ void main() {
     test('a piece read ahead is answered without reading it again, and so is one the player read whole', () async {
       final pieces = {for (var i = 0; i < 4; i++) 'stream/s1/$i': pattern(300000 + i)};
       final pc = FakePc(pieces, busyFirst: 1);
-      final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000);
+      final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000, readAhead: 0);
       addTearDown(proxy.dispose);
       final uri = await proxy.open(const StreamInfo(id: 'v', title: 'V', hls: true, streamId: 's1', segments: 4, segmentMs: 4000, durationMs: 16000));
       expect(await proxy.prefetch(uri, 2), isTrue, reason: 'past a PC still converting it');
@@ -277,6 +345,227 @@ void main() {
       proxy.close(uri);
       expect(proxy.hasPiece(uri, 2), isFalse);
       expect(await proxy.prefetch(uri, 0), isFalse, reason: 'a closed address reads nothing');
+    });
+
+    group('the pieces of a conversion', () {
+      const stream = StreamInfo(id: 'v', title: 'V', hls: true, streamId: 's1', segments: 40, segmentMs: 4000, durationMs: 160000);
+      Map<String, Uint8List> pieces() => {for (var i = 0; i < 40; i++) 'stream/s1/$i': pattern(300000 + i)};
+
+      // Lets what is on its way arrive: reads go out and are answered over several turns.
+      Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 50));
+
+      test('after the one the player asked for are read ahead of it, and given without asking the PC again', () async {
+        final pc = FakePc(pieces());
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        expect((await get(uri.resolve('p/2.ts'))).$3, pc.resources['stream/s1/2']);
+        await settle();
+        // The four after it are here, and no more.
+        expect([for (var i = 0; i < 9; i++) proxy.hasPiece(uri, i)], [false, false, true, true, true, true, true, false, false]);
+        // The next one is answered from them, and the one after those is read meanwhile.
+        final (status, headers, body) = await get(uri.resolve('p/3.ts'));
+        expect((status, headers['content-length']), (200, '300003'));
+        expect(body, pc.resources['stream/s1/3']);
+        expect(pc.reads('stream/s1/3').map((m) => m['offset']), [0, 128000, 256000], reason: 'read once');
+        await settle();
+        expect(proxy.hasPiece(uri, 7), isTrue);
+        expect(proxy.hasPiece(uri, 8), isFalse);
+      });
+
+      test('none are read ahead when told so', () async {
+        final pc = FakePc(pieces());
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000, readAhead: 0);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        expect((await get(uri.resolve('p/2.ts'))).$3, pc.resources['stream/s1/2']);
+        await settle();
+        expect(pc.reads('stream/s1/3'), isEmpty);
+      });
+
+      test('the one the player waits for is read before its length is known; the next waits for that', () async {
+        final pc = FakePc(pieces())
+          ..hold('stream/s1/5')
+          ..hold('stream/s1/6');
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000, ahead: 6);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        final asked = get(uri.resolve('p/5.ts'));
+        await settle();
+        // The PC is still converting it: three reads of it are out (half of the six that may be in flight), and none
+        // of the pieces after it, which the PC answers after these on the same channel.
+        expect(pc.reads('stream/s1/5').map((m) => m['offset']), [0, 128000, 256000]);
+        expect(pc.reads('stream/s1/6'), isEmpty);
+        pc.release('stream/s1/5');
+        expect((await asked).$3, pc.resources['stream/s1/5']);
+        await settle();
+        // Its length known, the next one's turn: as much of it as this one was long. The one after waits again.
+        expect(pc.reads('stream/s1/6').map((m) => m['offset']), [0, 128000, 256000]);
+        expect(pc.reads('stream/s1/7'), isEmpty);
+        pc.release('stream/s1/6');
+        await settle();
+        expect(pc.reads('stream/s1/7'), isNotEmpty);
+        expect(proxy.hasPiece(uri, 9), isTrue);
+      });
+
+      test('a read past the end of a piece shorter than the last one changes nothing', () async {
+        final pc = FakePc({...pieces(), 'stream/s1/1': pattern(1000)});
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        expect((await get(uri.resolve('p/0.ts'))).$3, pc.resources['stream/s1/0']);
+        final (status, headers, body) = await get(uri.resolve('p/1.ts'));
+        expect((status, headers['content-length']), (200, '1000'));
+        expect(body, pattern(1000));
+        await settle();
+        expect(proxy.hasPiece(uri, 2), isTrue);
+      });
+
+      test('reaches the player as it arrives', () async {
+        // A PC answered by hand: the first read of the piece, and later the rest.
+        final sent = <Map<String, dynamic>>[];
+        final reader = MediaReader(send: (text) => sent.add(jsonDecode(text) as Map<String, dynamic>));
+        final proxy = MediaProxy(reader: () => reader, chunk: 100000, readAhead: 0);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        final piece = pattern(250000);
+        void answer(Map<String, dynamic> read) {
+          final at = read['offset'] as int;
+          final part = piece.sublist(at.clamp(0, piece.length), (at + (read['count'] as int)).clamp(0, piece.length));
+          reader.onBinary(frame(read['id'] as int, 0, part.length, piece.length, part));
+        }
+
+        final socket = await Socket.connect(InternetAddress.loopbackIPv4, uri.port);
+        addTearDown(socket.destroy);
+        socket.write('GET ${uri.resolve('p/4.ts').path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+        final received = BytesBuilder();
+        final done = Completer<void>();
+        socket.listen(received.add, onDone: done.complete);
+        await settle();
+        final reads = sent.where((m) => m['type'] == 'read').toList();
+        expect(reads.map((m) => m['offset']), [0, 100000, 200000]);
+        answer(reads[0]);
+        await settle();
+        // The headers, with the length the first reply told, and the first 100000 bytes; the rest hasn't arrived.
+        final head = utf8.decode(received.toBytes().sublist(0, 400), allowMalformed: true);
+        expect(head, startsWith('HTTP/1.1 200'));
+        expect(head.toLowerCase(), contains('content-length: 250000'));
+        final headerEnd = head.indexOf('\r\n\r\n') + 4;
+        expect(received.length - headerEnd, 100000);
+        // The third arrives before the second: the player still gets them in order.
+        answer(reads[2]);
+        await settle();
+        expect(received.length - headerEnd, 100000);
+        answer(reads[1]);
+        await done.future;
+        expect(received.toBytes().sublist(headerEnd), piece);
+      });
+
+      test('read ahead are let go when the player moves elsewhere', () async {
+        final pc = FakePc(pieces())..hold('stream/s1/3');
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        expect((await get(uri.resolve('p/2.ts'))).$3, pc.resources['stream/s1/2']);
+        await settle();
+        final waiting = pc.reads('stream/s1/3').map((m) => m['id']).toSet();
+        expect(waiting, isNotEmpty);
+        // A seek: the reads of what was ahead of the old place are canceled, and the pieces ahead of the new one read.
+        expect((await get(uri.resolve('p/20.ts'))).$3, pc.resources['stream/s1/20']);
+        await settle();
+        expect(pc.sent.where((m) => m['type'] == 'cancel').map((m) => m['id']).toSet(), containsAll(waiting));
+        expect(proxy.hasPiece(uri, 24), isTrue);
+        pc.release('stream/s1/3');
+        await settle();
+        expect(proxy.hasPiece(uri, 3), isFalse);
+      });
+
+      test('a player about to open gets the first two at once, then the ones where it starts', () async {
+        final pc = FakePc(pieces())
+          ..hold('stream/s1/0')
+          ..hold('stream/s1/1');
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        // It will start at 1:21, in piece 20. libmpv reads the first two pieces first, wherever it opens.
+        proxy.startingAt(uri, 81000);
+        await settle();
+        expect(pc.reads('stream/s1/0'), isNotEmpty);
+        expect(pc.reads('stream/s1/1'), isNotEmpty, reason: "with the first one's, not after it");
+        expect(pc.reads('stream/s1/20'), isEmpty, reason: 'the PC converts the first two first');
+        pc.release('stream/s1/0');
+        await settle();
+        expect(pc.reads('stream/s1/20'), isEmpty);
+        pc.release('stream/s1/1');
+        await settle();
+        // The PC has both: the piece it starts at, and those after it, without the player having asked for any.
+        expect([for (final i in [0, 1, 2, 20, 21, 24, 25]) proxy.hasPiece(uri, i)], [true, true, false, true, true, true, false]);
+        // The player reading the first two doesn't move what is read ahead to them.
+        final before = pc.sent.length;
+        expect((await get(uri.resolve('p/0.ts'))).$3, pc.resources['stream/s1/0']);
+        expect((await get(uri.resolve('p/1.ts'))).$3, pc.resources['stream/s1/1']);
+        await settle();
+        expect(pc.sent.length, before);
+        expect(proxy.hasPiece(uri, 2), isFalse);
+        expect(proxy.hasPiece(uri, 20), isTrue);
+      });
+
+      test('a player starting at the beginning has its first pieces on the way before it asks', () async {
+        final pc = FakePc(pieces());
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        proxy.startingAt(uri, 0);
+        await settle();
+        expect([for (var i = 0; i < 6; i++) proxy.hasPiece(uri, i)], [true, true, true, true, true, false]);
+      });
+
+      test("with media links open, the length of a piece nobody waits for is asked on the link's own channel", () async {
+        final pc = FakePc(pieces())
+          ..addLink(1)
+          ..addLink(2)
+          ..hold('stream/s1/6')
+          ..hold('stream/s1/7');
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000, linkChunk: 64000, linkAhead: 4);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        expect((await get(uri.resolve('p/5.ts'))).$3, pc.resources['stream/s1/5']);
+        await settle();
+        // The piece the player waited for went out on the media links, in the shorter reads used over them.
+        expect(pc.reads('stream/s1/5').map((m) => m['on']).toSet(), {1, 2});
+        expect(pc.reads('stream/s1/5').map((m) => m['count']).toSet().difference({64000, 300005 % 64000}), isEmpty);
+        // The PC is still converting the next two: one byte of each is asked on the link's own channel, where the PC
+        // holding them holds up nothing, and none of either on a media link.
+        for (final held in ['stream/s1/6', 'stream/s1/7']) {
+          expect(pc.reads(held), hasLength(1));
+          expect(pc.reads(held).single, containsPair('on', 'link'));
+          expect((pc.reads(held).single['offset'], pc.reads(held).single['count']), (0, 1));
+        }
+        // Converted, their lengths arrive and they are read on the media links.
+        pc.release('stream/s1/6');
+        pc.release('stream/s1/7');
+        await settle();
+        expect(pc.reads('stream/s1/6').skip(1).map((m) => m['on']).toSet(), {1, 2});
+        expect([for (var i = 6; i < 11; i++) proxy.hasPiece(uri, i)], [true, true, true, true, false]);
+        // The player gets one of them whole.
+        expect((await get(uri.resolve('p/6.ts'))).$3, pc.resources['stream/s1/6']);
+      });
+
+      test('a conversion the PC let go of is reported for the piece the player asked for, not for those read ahead', () async {
+        final pc = FakePc({'stream/s1/2': pattern(300002)});
+        final lost = <StreamInfo>[];
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 128000, onLost: lost.add);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        // Piece 2 is here; the PC has none of those after it.
+        expect((await get(uri.resolve('p/2.ts'))).$3, pc.resources['stream/s1/2']);
+        await settle();
+        expect(lost, isEmpty, reason: 'nobody asked for the pieces read ahead');
+        // One failed read says so for all of them: they aren't each asked for in turn.
+        expect(pc.sent.where((m) => m['type'] == 'read' && m['resource'] != 'stream/s1/2').map((m) => m['resource']).toSet(), {'stream/s1/3'});
+        expect((await get(uri.resolve('p/3.ts'))).$1, 502);
+        expect(lost, [stream]);
+      });
     });
 
     test('a stream the PC said it no longer has is answered here, without asking the PC again', () async {

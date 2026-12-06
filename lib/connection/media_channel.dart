@@ -37,6 +37,8 @@ class MediaRead {
   final String _resource;
   final int _offset, _count;
   _Lane? _lane;
+  // What of it its channel still owes ([_Lane.owed]).
+  int _owed = 0;
   final Completer<MediaReply> _done = Completer();
   Uint8List? _bytes;
   int _received = 0;
@@ -52,6 +54,28 @@ class _Lane {
   _Lane(this.send);
   final void Function(String text) send;
   int active = 0;
+
+  // The bytes asked for on it that aren't here yet.
+  int owed = 0;
+
+  // How many bytes a second it carried lately, and when that was last measured; 0 while not known. Measured from one
+  // frame of a reply to the next, so the wait for a reply's first frame, which can be the PC's, isn't in it.
+  double rate = 0;
+  DateTime? ratedAt, lastFrame;
+  int sampleBytes = 0, sampleMicros = 0;
+
+  void carried(int offset, int data, DateTime now) {
+    final last = lastFrame;
+    lastFrame = now;
+    if (offset <= 0 || last == null) return;
+    sampleBytes += data;
+    sampleMicros += now.difference(last).inMicroseconds;
+    if (sampleMicros < 500000) return;
+    final sample = sampleBytes * 1e6 / sampleMicros;
+    rate = rate == 0 ? sample : rate * 0.6 + sample * 0.4;
+    ratedAt = now;
+    sampleBytes = sampleMicros = 0;
+  }
 }
 
 /// The phone's side of the `media-v1` channel (PHONE-REMOTE.md): reads go out as text, replies come back as binary
@@ -69,7 +93,9 @@ class MediaReader {
   static const int headerBytes = 24;
 
   final Map<int, MediaRead> _active = {};
+  // Reads waiting for a place: on any channel reads go out on, and on the link's own channel.
   final Queue<MediaRead> _waiting = Queue();
+  final Queue<MediaRead> _waitingOnLink = Queue();
 
   // The link's own media channel, and media links (PHONE-REMOTE.md, "Media links") by their number. While there are
   // media links, new reads go on them, each to the one with the fewest in flight, and the link's own connection carries
@@ -79,6 +105,9 @@ class MediaReader {
 
   /// How many channels reads go out on.
   int get lanes => _lanes.isEmpty ? 1 : _lanes.length;
+
+  /// How many media links are open: 0 while reads go out on the link's own channel.
+  int get mediaLinks => _lanes.length;
 
   /// A media link's channel is open: new reads may go out on it as well.
   void addLane(Object key, void Function(String text) send) {
@@ -95,6 +124,7 @@ class MediaReader {
     for (final read in orphaned) {
       _active.remove(read.id);
       read._lane = null;
+      read._owed = 0;
       read._bytes = null;
       read._received = 0;
       read._sent = false;
@@ -107,17 +137,43 @@ class MediaReader {
     _pump();
   }
 
-  _Lane? _freeLane() {
+  // How long a media link's measured speed is believed: one that carried nothing since is tried again as the fastest.
+  static const _rateBelieved = Duration(seconds: 15);
+
+  // The channel a read of [count] bytes goes out on: the one that would have it here soonest, going by what each owes
+  // and how fast it carried lately. Media links over the same route differ several times in speed, and the PC answers
+  // each one's reads in order: dealt out evenly, the slowest held several reads, and the player, which gets the video
+  // in order, waited for those while the others had long delivered what came after. While no speed is known, the
+  // channel with the fewest reads in flight.
+  _Lane? _freeLane(int count) {
+    final lanes = _lanes.isEmpty ? [_main] : _lanes.values;
+    final now = clock.now();
+    double known(_Lane lane) => lane.rate > 0 && now.difference(lane.ratedAt!) < _rateBelieved ? lane.rate : 0;
+    var fastest = 0.0;
+    for (final lane in lanes) {
+      if (known(lane) > fastest) fastest = known(lane);
+    }
     _Lane? best;
-    for (final lane in _lanes.isEmpty ? [_main] : _lanes.values) {
-      if (lane.active < window && (best == null || lane.active < best.active)) best = lane;
+    var bestWait = double.infinity;
+    for (final lane in lanes) {
+      if (lane.active >= window) continue;
+      final rate = known(lane) > 0 ? known(lane) : fastest;
+      final wait = rate > 0 ? (lane.owed + count) / rate : lane.active.toDouble();
+      if (wait < bestWait) {
+        best = lane;
+        bestWait = wait;
+      }
     }
     return best;
   }
 
   MediaRead? _release(int id) {
     final read = _active.remove(id);
-    if (read?._lane case final lane?) lane.active--;
+    if (read?._lane case final lane?) {
+      lane.active--;
+      lane.owed -= read!._owed;
+      read._owed = 0;
+    }
     return read;
   }
   int _next = 0;
@@ -157,8 +213,11 @@ class MediaReader {
     _busySince = null;
   }
 
-  /// Reads [count] bytes of [resource] from [offset].
-  MediaRead read(String resource, int offset, int count) {
+  /// Reads [count] bytes of [resource] from [offset]. [onLink]: on the link's own channel, also while media links are
+  /// open and other reads go out on them. For a small read whose answer may wait on the PC, as the length of a piece it
+  /// is still converting does: the PC answers each channel's reads in order, so on a media link the video asked for
+  /// after it would wait as long.
+  MediaRead read(String resource, int offset, int count, {bool onLink = false}) {
     if (count < 1 || count > maxRead || offset < 0) throw ArgumentError('Invalid read');
     _next = (_next + 1) & 0x7fffffff;
     final read = MediaRead._(this, _next, resource, offset, count);
@@ -166,33 +225,41 @@ class MediaReader {
       read._done.completeError(MediaReadException('closed', _closedReason));
       return read;
     }
-    _waiting.add(read);
+    (onLink ? _waitingOnLink : _waiting).add(read);
     _pump();
     return read;
   }
 
   void _pump() {
-    while (!_closed && _waiting.isNotEmpty) {
-      final lane = _freeLane();
-      if (lane == null) break;
-      final read = _waiting.removeFirst();
-      if (read._done.isCompleted) continue;
-      if (_active.isEmpty) _busySince ??= clock.now();
-      // Only a read with none ahead of it on its channel is timed to its first frame: the PC answers each channel's reads
-      // in order, so a later one also waits for the replies before it.
-      read._sentAt = lane.active == 0 ? clock.now() : null;
-      _active[read.id] = read;
-      read._lane = lane;
-      lane.active++;
-      read._sent = true;
-      try {
-        lane.send(jsonEncode({'type': 'read', 'id': read.id, 'resource': read._resource, 'offset': read._offset, 'count': read._count}));
-      } catch (_) {
-        _finish(read, error: const MediaReadException('closed', 'The connection to the PC closed.'));
-        continue;
-      }
-      _arm(read);
+    while (!_closed && _waitingOnLink.isNotEmpty && _main.active < window) {
+      _send(_waitingOnLink.removeFirst(), _main);
     }
+    while (!_closed && _waiting.isNotEmpty) {
+      final lane = _freeLane(_waiting.first._count);
+      if (lane == null) break;
+      _send(_waiting.removeFirst(), lane);
+    }
+  }
+
+  void _send(MediaRead read, _Lane lane) {
+    if (read._done.isCompleted) return;
+    if (_active.isEmpty) _busySince ??= clock.now();
+    // Only a read with none ahead of it on its channel is timed to its first frame: the PC answers each channel's reads
+    // in order, so a later one also waits for the replies before it.
+    read._sentAt = lane.active == 0 ? clock.now() : null;
+    _active[read.id] = read;
+    read._lane = lane;
+    lane.active++;
+    read._owed = read._count;
+    lane.owed += read._count;
+    read._sent = true;
+    try {
+      lane.send(jsonEncode({'type': 'read', 'id': read.id, 'resource': read._resource, 'offset': read._offset, 'count': read._count}));
+    } catch (_) {
+      _finish(read, error: const MediaReadException('closed', 'The connection to the PC closed.'));
+      return;
+    }
+    _arm(read);
   }
 
   // The PC answers in order, so on a slow link a read waits behind the ones before it. It times out only when no
@@ -218,6 +285,7 @@ class MediaReader {
   void _abort(MediaRead read, MediaReadException error) {
     if (read._done.isCompleted) return;
     _waiting.removeWhere((waiting) => identical(waiting, read));
+    _waitingOnLink.removeWhere((waiting) => identical(waiting, read));
     if (identical(_active[read.id], read)) {
       final lane = read._lane;
       _release(read.id);
@@ -273,6 +341,12 @@ class MediaReader {
       _firstBytes.add(clock.now().difference(sentAt).inMicroseconds / 1000);
     }
     read._received += data;
+    if (read._lane case final lane?) {
+      final paid = data < read._owed ? data : read._owed;
+      read._owed -= paid;
+      lane.owed -= paid;
+      lane.carried(offset, data, clock.now());
+    }
     _usedBytes += data;
     if (read._received >= total) _finish(read, reply: MediaReply(bytes, resourceLength));
   }
@@ -297,11 +371,12 @@ class MediaReader {
     if (_closed) return;
     _closed = true;
     _closedReason = reason;
-    final all = [..._active.values, ..._waiting];
+    final all = [..._active.values, ..._waiting, ..._waitingOnLink];
     _active.clear();
     _lanes.clear();
     _idleIfDone();
     _waiting.clear();
+    _waitingOnLink.clear();
     for (final read in all) {
       if (!read._done.isCompleted) read._done.completeError(MediaReadException('closed', reason));
     }
