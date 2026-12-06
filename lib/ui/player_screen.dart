@@ -916,7 +916,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   // Full screen, or back upright, for a player that turns with the phone: it keeps that shape until the phone is turned to
-  // match, then turns with it again. Back upright, the video is at the top again.
+  // match, then turns with it again. Full screen turns over with the phone even while auto-rotate is off
+  // (PictureInPicture.kt). Back upright, the video is at the top again.
   void _fullScreen(bool on) {
     if (!on) _centered = false;
     unawaited(pip.hold(landscape: on));

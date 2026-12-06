@@ -30,7 +30,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         pictureInPicture?.dispose()
-        pictureInPicture = PictureInPicture(this, flutterEngine.dartExecutor.binaryMessenger)
+        pictureInPicture = PictureInPicture(this, flutterEngine.dartExecutor.binaryMessenger, landscape)
         // The camera cutout's safe insets, in pixels. Flutter reports none while the system bars are hidden, which is
         // when the player needs them.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "blackpearl/display").setMethodCallHandler { call, result ->

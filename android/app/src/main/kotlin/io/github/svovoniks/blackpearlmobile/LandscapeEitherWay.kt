@@ -15,6 +15,8 @@ import kotlin.math.abs
  * sensor landscape should do this, but some phones keep it to one side while the rotation is locked. So the app reads
  * the phone's tilt itself and asks for the one side it is held in, which every phone honors.
  *
+ * The full screen of a player that turns with the phone uses it too, while auto-rotate is off (PictureInPicture.kt).
+ *
  * It ends when the player asks for another shape or closes (stop()), and by itself once anything else asks for one. The
  * sensor rests while the app is out of sight; in the small window its readings are ignored.
  */
@@ -132,5 +134,15 @@ class LandscapeEitherWay(private val activity: Activity) {
     fun stop() {
         quiet()
         asked = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    /** Whether it follows the phone now (until anything else asks for a shape). */
+    val active: Boolean get() = mine()
+
+    /** Ends it, as stop(); true if the activity still has the shape this asked for, which the caller then replaces. */
+    fun end(): Boolean {
+        val owned = mine()
+        stop()
+        return owned
     }
 }
