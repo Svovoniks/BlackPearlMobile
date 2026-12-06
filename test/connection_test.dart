@@ -296,6 +296,22 @@ void main() {
       expect(answer?['type'], 'queues');
       expect(quiet, isTrue);
 
+      // Acquire's and Add titles' answers reach their requests too: a type left out was never answered.
+      for (final (asked, answered) in const [
+        ('acquire-options', 'acquire-options'),
+        ('acquire-browse', 'acquire-results'),
+        ('acquire-start', 'acquire-done'),
+        ('title-search', 'title-results'),
+        ('title-details', 'title-details'),
+        ('title-add', 'title-added'),
+      ]) {
+        Map<String, dynamic>? got;
+        unawaited(h.connection.ask(asked, const {}).then((a) => got = a));
+        h.peer.receive({'type': answered, 'request': h.peer.sent.last['request']});
+        async.flushMicrotasks();
+        expect(got?['type'], answered, reason: '$asked is answered by $answered');
+      }
+
       // An answer that doesn't come holds reads back only for the time given.
       unawaited(h.connection.ask('queues', const {}).catchError((Object _) => <String, dynamic>{}));
       quiet = false;

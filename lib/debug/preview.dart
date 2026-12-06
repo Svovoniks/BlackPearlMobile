@@ -22,6 +22,7 @@ import '../ui/player_screen.dart';
 import '../ui/remote_screen.dart';
 import '../ui/remote_tracks.dart';
 import '../ui/settings_screen.dart';
+import 'titles_preview.dart';
 import '../ui/theme.dart';
 import '../ui/update_banner.dart';
 import '../update/app_update.dart';
@@ -272,6 +273,7 @@ class PreviewApp extends StatelessWidget {
         ),
       ),
       'chooser' => const _ChooserPreview(),
+      'missing' || 'add-title' => titlesPreview(screen),
       'player' || 'player-upnext' || 'player-movie' => _PlayerPreview(video: video, screen: screen),
       'settings' => SettingsScreen(
         model: AppModel(store: PairedPcStore(MemorySecretStore()), connect: (_, {onPaired, onPcName}) => throw UnsupportedError('preview')),

@@ -8,10 +8,13 @@ import 'package:material_ui/material_ui.dart';
 import '../connection/remote_link.dart';
 import '../protocol/library.dart';
 import '../protocol/remote_state.dart';
+import '../protocol/titles.dart';
+import 'acquire_sheet.dart';
 import 'artwork.dart';
 import 'mini_remote_bar.dart';
 import 'pebbles.dart';
 import 'queue_widgets.dart';
+import 'sheet_parts.dart';
 import 'status_copy.dart';
 import 'theme.dart';
 
@@ -87,7 +90,26 @@ bool canMarkWatched(RemoteLink link, LibraryEntry entry, LibraryActions actions)
     actions.markWatched != null &&
     link.features.contains('mark-watched') &&
     entry.kind != 'Music' &&
+    !(entry.placeholder && !entry.opensList) &&
     (entry.level == 'movie' || entry.level == 'episode' || entry.playable || entry.opensList);
+
+/// What a placeholder is: missing since it aired, or upcoming.
+String placeholderStatus(LibraryEntry entry) {
+  final date = entry.airDate == null ? '' : airDateLabel(entry.airDate);
+  if (entry.upcoming) return date.isEmpty ? 'Upcoming' : (entry.level == 'movie' ? 'Comes out $date' : 'Upcoming · airs $date');
+  return date.isEmpty ? 'Missing' : (entry.level == 'movie' ? 'Missing · out since $date' : 'Missing · aired $date');
+}
+
+/// Opens Acquire for [target] and says how it went; true once the PC handed it to a plugin.
+Future<bool> acquireFromPhone(BuildContext context, {required RemoteLink link, required AcquireTarget target}) async {
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  final message = await showAcquireSheet(context, link: link, target: target);
+  if (message == null) return false;
+  messenger
+    ?..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(message), duration: const Duration(seconds: 5)));
+  return true;
+}
 
 /// What a long press on a title offers, without opening it: where to play it, its watched mark, and in Continue
 /// watching, taking it out of the row.
@@ -213,6 +235,14 @@ class LibraryListing extends ChangeNotifier {
   int? get nextPage => _next?.page;
   bool get started => _started;
 
+  // Library listings ask for missing and upcoming placeholders where the PC lists them; Home, queues and a show's
+  // episode order stay files only.
+  Map<String, dynamic> _wire(BrowseRequest request) =>
+      (link.features.contains('missing') && !request.home && request.queue == null && request.episodesOf == null && !request.unwatched
+              ? request.withMissing(true)
+              : request)
+          .toJson();
+
   Future<void> load() async {
     _started = true;
     entries.clear();
@@ -233,7 +263,7 @@ class LibraryListing extends ChangeNotifier {
       var next = request;
       LibraryPage page;
       do {
-        page = LibraryPage.fromJson(await link.ask('browse', next.toJson()));
+        page = LibraryPage.fromJson(await link.ask('browse', _wire(next)));
         if (_disposed) return;
         fresh.addAll(page.entries.where((entry) => seen.add(_key(entry))));
         next = next.nextPage();
@@ -266,7 +296,7 @@ class LibraryListing extends ChangeNotifier {
     error = null;
     _notify();
     try {
-      final page = LibraryPage.fromJson(await link.ask('browse', request.toJson()));
+      final page = LibraryPage.fromJson(await link.ask('browse', _wire(request)));
       if (_disposed) return;
       final seen = {for (final entry in entries) _key(entry)};
       entries.addAll(page.entries.where((entry) => seen.add(_key(entry))));
@@ -1222,7 +1252,8 @@ class PosterCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Artwork(link: link, token: entry.artwork, width: 342, icon: _iconFor(entry)),
+                  Opacity(opacity: entry.placeholder ? 0.45 : 1, child: Artwork(link: link, token: entry.artwork, width: 342, icon: _iconFor(entry))),
+                  if (entry.placeholder) Positioned(left: 6, bottom: 6, child: _PlaceholderBadge(upcoming: entry.upcoming)),
                   if (entry.watched) const Positioned(top: 6, right: 6, child: _WatchedMark()),
                   if (progress != null) Positioned(left: 8, right: 8, bottom: 8, child: _ProgressBar(progress)),
                 ],
@@ -1241,6 +1272,53 @@ class PosterCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Missing or Upcoming, on the picture of a title the PC has no file of.
+class _PlaceholderBadge extends StatelessWidget {
+  const _PlaceholderBadge({required this.upcoming});
+  final bool upcoming;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+    decoration: BoxDecoration(color: const Color(0xE6151A17), borderRadius: BorderRadius.circular(8)),
+    child: Text(
+      upcoming ? 'Upcoming' : 'Missing',
+      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: upcoming ? Palette.muted : const Color(0xFFE8C66A)),
+    ),
+  );
+}
+
+/// The dashed frame a placeholder shows instead of a picture.
+class _DashedFrame extends StatelessWidget {
+  const _DashedFrame({required this.icon});
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    painter: _DashPainter(),
+    child: Center(child: Icon(icon, size: 22, color: const Color(0xFF6B776F))),
+  );
+}
+
+class _DashPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = const Color(0xFF3A433D)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+    final path = Path()..addRRect(RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(10)).deflate(0.75));
+    for (final metric in path.computeMetrics()) {
+      for (var at = 0.0; at < metric.length; at += 9) {
+        canvas.drawPath(metric.extractPath(at, math.min(at + 5, metric.length)), paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DashPainter oldDelegate) => false;
 }
 
 /// The room a card's title and caption take under its picture at the phone's text size (with the gap above them).
@@ -1590,6 +1668,19 @@ class _ShowScreenState extends State<ShowScreen> {
     unawaited(Future<void>.delayed(const Duration(milliseconds: 600), () => mounted ? _listing.reload() : null));
   }
 
+  // Acquire, from a placeholder's row or the season's missing episodes. The PC scans for the files once they arrive;
+  // until then the list shows what's still missing.
+  Future<void> _acquire(AcquireTarget target) async {
+    if (await acquireFromPhone(context, link: widget.link, target: target) && mounted) unawaited(_listing.reload());
+  }
+
+  // The season this page lists, when it lists one: its number, and an entry of the show to name it by.
+  (int, String)? get _seasonShown {
+    final season = widget.show.level == 'season' ? widget.show : widget.season;
+    final number = season?.season;
+    return number == null ? null : (number, _listing.entries.firstOrNull?.id ?? season!.id);
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(listenable: widget.link, builder: (context, _) => _page(context));
 
@@ -1600,6 +1691,7 @@ class _ShowScreenState extends State<ShowScreen> {
     final canMark = widget.actions.markWatched != null && link.features.contains('mark-watched');
     final whole = season == null && widget.show.level != 'season' ? 'show' : 'season';
     final target = quickPlayTarget(link, widget.actions);
+    final acquire = canAcquire(link) && link.status.isConnected;
     return Scaffold(
       // This page covers the tabs: what the PC plays keeps its buttons here.
       bottomNavigationBar: MiniRemoteBar.forPage(link, widget.actions.openRemote),
@@ -1637,6 +1729,10 @@ class _ShowScreenState extends State<ShowScreen> {
               action: ('Try again', () => unawaited(_listing.load())),
             );
           }
+          final shown = _seasonShown;
+          final banner = !acquire || shown == null
+              ? null
+              : _missingBanner(entries: _listing.entries, onAcquire: () => unawaited(_acquire(AcquireTarget(id: shown.$2, level: 'season', season: shown.$1))));
           return NotificationListener<ScrollNotification>(
             onNotification: (notification) {
               if (notification.metrics.extentAfter < 400 && _listing.hasMore && _listing.error == null) unawaited(_listing.more());
@@ -1658,6 +1754,7 @@ class _ShowScreenState extends State<ShowScreen> {
                     ),
                     const SizedBox(height: 16),
                   ],
+                  ?banner,
                   for (final entry in _listing.entries)
                     _EpisodeRow(
                       link: widget.link,
@@ -1667,6 +1764,7 @@ class _ShowScreenState extends State<ShowScreen> {
                       target: target,
                       starting: _starting == entry.id,
                       onPlay: _starting == null ? _play : null,
+                      onAcquire: acquire ? (entry) => unawaited(_acquire(AcquireTarget.of(entry))) : null,
                     ),
                   if (_listing.hasMore) ListingFooter(listing: _listing),
                 ],
@@ -1679,8 +1777,62 @@ class _ShowScreenState extends State<ShowScreen> {
   }
 }
 
+/// A season's missing and upcoming episodes at the top of its list, with Acquire for them all. Null when it has none.
+Widget? _missingBanner({required List<LibraryEntry> entries, required VoidCallback onAcquire}) {
+  final episodes = entries.where((e) => e.placeholder && e.level == 'episode').toList();
+  if (episodes.isEmpty) return null;
+  final upcoming = episodes.where((e) => e.upcoming).length;
+  final missing = episodes.length - upcoming;
+  final next = episodes.where((e) => e.upcoming).map((e) => e.airDate).whereType<String>().firstOrNull;
+  return Padding(
+    padding: const EdgeInsets.fromLTRB(0, 4, 8, 10),
+    child: Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+      decoration: BoxDecoration(color: Palette.surface, borderRadius: BorderRadius.circular(18)),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  missing > 0 ? '$missing ${missing == 1 ? 'episode' : 'episodes'} missing' : '$upcoming ${upcoming == 1 ? 'episode' : 'episodes'} coming',
+                  style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600),
+                ),
+                if (upcoming > 0 && missing > 0 || next != null) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    [if (missing > 0 && upcoming > 0) '$upcoming more ${upcoming == 1 ? 'is' : 'are'} upcoming', if (next != null) 'next airs ${airDateLabel(next)}'].join(' · '),
+                    style: const TextStyle(fontSize: 12.5, color: Palette.muted),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Pebble(
+            lit: true,
+            height: 44,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            onTap: onAcquire,
+            semanticLabel: missing > 0 ? 'Acquire the missing episodes' : 'Acquire the upcoming episodes',
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.download_rounded, size: 18),
+                const SizedBox(width: 6),
+                Text(missing > 0 ? 'Acquire missing' : 'Acquire', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 class _EpisodeRow extends StatelessWidget {
-  const _EpisodeRow({required this.link, required this.entry, required this.onOpen, this.onHold, this.target, this.starting = false, this.onPlay});
+  const _EpisodeRow({required this.link, required this.entry, required this.onOpen, this.onHold, this.target, this.starting = false, this.onPlay, this.onAcquire});
   final RemoteLink link;
   final LibraryEntry entry;
   final void Function(LibraryEntry entry) onOpen;
@@ -1695,10 +1847,14 @@ class _EpisodeRow extends StatelessWidget {
   /// Null while another row's episode starts.
   final void Function(LibraryEntry entry)? onPlay;
 
+  /// For a placeholder, when the PC offers Acquire.
+  final void Function(LibraryEntry entry)? onAcquire;
+
   @override
   Widget build(BuildContext context) {
     final progress = entry.progress;
     final isSeason = entry.level == 'season';
+    final placeholder = entry.placeholder;
     return Semantics(
       button: true,
       label: entry.title,
@@ -1713,25 +1869,34 @@ class _EpisodeRow extends StatelessWidget {
               SizedBox(
                 width: isSeason ? 64 : 128,
                 height: isSeason ? 96 : 72,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Artwork(link: link, token: entry.artwork, width: 256, icon: Icons.tv_rounded, radius: 10),
-                    if (progress != null) Positioned(left: 6, right: 6, bottom: 6, child: _ProgressBar(progress)),
-                  ],
-                ),
+                child: placeholder && entry.artwork == null
+                    ? const _DashedFrame(icon: Icons.tv_rounded)
+                    : Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          Opacity(opacity: placeholder ? 0.4 : 1, child: Artwork(link: link, token: entry.artwork, width: 256, icon: Icons.tv_rounded, radius: 10)),
+                          if (progress != null) Positioned(left: 6, right: 6, bottom: 6, child: _ProgressBar(progress)),
+                        ],
+                      ),
               ),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(entry.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600)),
+                    Text(
+                      entry.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: placeholder ? const Color(0xFFB8C3BB) : null),
+                    ),
                     const SizedBox(height: 3),
                     Text(
                       // A season's card stands on its first episode, whose number and length aren't the season's.
                       isSeason
                           ? entry.caption
+                          : placeholder
+                          ? [if (entry.episode != null && !entry.title.startsWith('Episode ${entry.episode}')) 'Episode ${entry.episode}', placeholderStatus(entry)].join(' · ')
                           : [
                               if (entry.episode != null && !entry.title.startsWith('Episode ${entry.episode}')) 'Episode ${entry.episode}',
                               if (entry.runtimeMinutes != null && entry.runtimeMinutes! > 0) '${entry.runtimeMinutes} min',
@@ -1740,12 +1905,25 @@ class _EpisodeRow extends StatelessWidget {
                       // Beside the play button there is less width: a second line keeps where it stopped in view.
                       maxLines: isSeason ? 1 : 2,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12.5, color: Palette.muted),
+                      style: TextStyle(fontSize: 12.5, color: placeholder && !isSeason && !entry.upcoming ? const Color(0xFFE8C66A) : Palette.muted),
                     ),
                   ],
                 ),
               ),
               if (entry.watched) const Padding(padding: EdgeInsets.only(left: 8), child: _WatchedMark()),
+              if (placeholder && onAcquire != null)
+                Padding(
+                  padding: EdgeInsets.only(left: 4, right: isSeason ? 4 : 0),
+                  child: Pebble(
+                    width: 48,
+                    height: 40,
+                    tapArea: Pebble.fingertip,
+                    color: Palette.accentSoft,
+                    onTap: () => onAcquire!(entry),
+                    semanticLabel: 'Acquire ${entry.title}',
+                    child: const Icon(Icons.download_rounded, size: 20, color: Palette.accent),
+                  ),
+                ),
               if (isSeason) const Padding(padding: EdgeInsets.only(right: 8), child: Icon(Icons.chevron_right_rounded, color: Palette.muted)),
               // One tap plays the episode where videos were last played, without its sheet.
               if (entry.playable && target != null)
@@ -1769,7 +1947,7 @@ class _EpisodeRow extends StatelessWidget {
                           ),
                   ),
                 )
-              else if (!isSeason)
+              else if (!isSeason && !(placeholder && onAcquire != null))
                 const SizedBox(width: 8),
             ],
           ),
@@ -1927,7 +2105,37 @@ class _TitleSheetState extends State<_TitleSheet> {
               Text(entry.overview, style: const TextStyle(fontSize: 14, height: 1.4)),
             ],
             const SizedBox(height: 20),
-            if (!entry.playable)
+            if (entry.placeholder) ...[
+              Row(
+                children: [
+                  Icon(entry.upcoming ? Icons.schedule_rounded : Icons.error_outline_rounded, size: 18, color: entry.upcoming ? Palette.muted : const Color(0xFFE8C66A)),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text('Not on the PC yet · ${placeholderStatus(entry)}', style: const TextStyle(fontSize: 13.5))),
+                ],
+              ),
+              const SizedBox(height: 14),
+              if (canAcquire(link))
+                Pebble(
+                  lit: true,
+                  height: 50,
+                  enabled: link.status.isConnected,
+                  onTap: () async {
+                    final navigator = Navigator.of(context);
+                    if (await acquireFromPhone(context, link: link, target: AcquireTarget.of(entry)) && navigator.mounted) navigator.pop();
+                  },
+                  semanticLabel: 'Acquire ${entry.title}',
+                  child: const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.download_rounded, size: 20),
+                      SizedBox(width: 8),
+                      Text('Acquire', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+                    ],
+                  ),
+                )
+              else
+                const Text('It shows here once the PC finds its file.', style: TextStyle(color: Palette.muted, fontSize: 13)),
+            ] else if (!entry.playable)
               const Text('This title has no file to play.', style: TextStyle(color: Palette.muted))
             else ...[
               if (!canWatch)
