@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:blackpearl_mobile/connection/remote_link.dart';
+import 'package:blackpearl_mobile/connection/transport.dart';
+import 'package:clock/clock.dart';
 import 'package:blackpearl_mobile/debug/preview.dart';
 import 'package:blackpearl_mobile/playback/phone_playback.dart';
 import 'package:blackpearl_mobile/protocol/library.dart';
@@ -1203,6 +1205,195 @@ void main() {
     expect(playback.error, 'Its drive may be disconnected.');
     playback.dispose();
   });
+
+  group('a quality that follows the link', () {
+    Map<String, dynamic> file() => {'type': 'stream', 'id': 'film', 'kind': 'file', 'resource': 'file/film', 'length': 1000, 'durationMs': 600000,
+      'qualities': ['original', '720p', '480p']};
+    Map<String, dynamic> converted(String quality) => {
+      'type': 'stream', 'id': 'film', 'kind': 'hls', 'streamId': 'a' * 32, 'segments': 150, 'segmentMs': 4000, 'durationMs': 600000,
+      'quality': quality, 'qualities': ['original', '720p', '480p'],
+    };
+
+    test('a video that started at home moves to the conversion it would have started with away from home', () async {
+      final pc = link()..status = const LinkStatus(LinkPhase.connected, path: NetworkPath.home);
+      final player = _FakePlayer();
+      final playback = PhonePlayback(link: pc, createPlayer: () => player);
+      pc.answer = (type, fields) async => fields['quality'] == 'auto' ? file() : converted(fields['quality'] as String);
+      await playback.watch('film');
+      expect(pc.asked.single.$2, containsPair('network', 'home'));
+      player.positionMs = 90000;
+      player.positions.add(const Duration(seconds: 90));
+      await pumpEventQueue();
+      // The Wi-Fi goes, or a VPN comes on: the link comes back through the relay.
+      pc.status = const LinkStatus(LinkPhase.connected, path: NetworkPath.relayed);
+      await pumpEventQueue();
+      expect(pc.asked, hasLength(2));
+      expect(pc.asked.last.$2, allOf(containsPair('quality', '720p'), containsPair('network', 'relayed')));
+      // Coming home again leaves the conversion alone.
+      pc.status = const LinkStatus(LinkPhase.connected, path: NetworkPath.home);
+      await pumpEventQueue();
+      expect(pc.asked, hasLength(2));
+      playback.dispose();
+    });
+
+    test("one whose quality was picked by hand, or that is converted already, stays as it is", () async {
+      final pc = link()..status = const LinkStatus(LinkPhase.connected, path: NetworkPath.home);
+      final playback = PhonePlayback(link: pc, createPlayer: _FakePlayer.new);
+      pc.answer = (type, fields) async => fields['quality'] == '480p' ? converted('480p') : file();
+      await playback.watch('film');
+      await playback.changeQuality('480p');
+      pc.status = const LinkStatus(LinkPhase.connected, path: NetworkPath.away);
+      await pumpEventQueue();
+      expect(pc.asked.map((a) => a.$2['quality']), ['auto', '480p']);
+      playback.dispose();
+    });
+
+    test('a video that keeps running out of data steps down a quality, and the next episode opens at it', () async {
+      var now = DateTime(2026, 12, 5, 20);
+      await withClock(Clock(() => now), () async {
+        final pc = link()..status = const LinkStatus(LinkPhase.connected, path: NetworkPath.relayed);
+        final player = _FakePlayer();
+        final playback = PhonePlayback(link: pc, createPlayer: () => player);
+        pc.answer = (type, fields) async => converted(fields['quality'] == '480p' ? '480p' : '720p');
+        await playback.watch('film');
+        Future<void> playFor(int seconds) async {
+          for (var i = 0; i < seconds; i++) {
+            now = now.add(const Duration(seconds: 1));
+            player.positionMs += 1000;
+            player.positions.add(Duration(milliseconds: player.positionMs));
+          }
+          await pumpEventQueue();
+        }
+
+        Future<void> stall(Duration length) async {
+          player.bufferings.add(true);
+          await pumpEventQueue();
+          now = now.add(length);
+          player.bufferings.add(false);
+          await pumpEventQueue();
+        }
+
+        player.playing = true;
+        player.positionMs = 60000;
+        await playFor(10);
+        // A short wait for data now and then is no reason.
+        await stall(const Duration(milliseconds: 800));
+        await playFor(20);
+        await stall(const Duration(seconds: 3));
+        expect(pc.asked, hasLength(1));
+        // Nor is the wait just after a seek.
+        player.positionMs = 300000;
+        await playFor(1);
+        await stall(const Duration(seconds: 3));
+        expect(pc.asked, hasLength(1));
+        // A second stall within two minutes is.
+        await playFor(30);
+        await stall(const Duration(seconds: 4));
+        expect(pc.asked, hasLength(2));
+        expect(pc.asked.last.$2, containsPair('quality', '480p'));
+        expect(playback.autoQuality, '480p');
+        expect(playback.notice.value, contains('480p'));
+        // At the lowest quality there is nothing lower to go to.
+        await playFor(60);
+        await stall(const Duration(seconds: 3));
+        await playFor(10);
+        await stall(const Duration(seconds: 3));
+        expect(pc.asked, hasLength(2));
+        await playback.playEpisode(const EpisodeStep(id: 'next', title: 'Episode 2'));
+        expect(pc.asked.last.$2, allOf(containsPair('id', 'next'), containsPair('quality', '480p')));
+        playback.dispose();
+      });
+    });
+
+    // A video that stops while the link is down waits for the link; that says nothing about its speed. Taken for a slow
+    // link, it stepped the file down to 1080p, and that won over the 720p a relay should get once the link came back.
+    group('with the file playing at home', () {
+      Map<String, dynamic> file() => {'type': 'stream', 'id': 'film', 'kind': 'file', 'resource': 'file/film', 'length': 1000, 'durationMs': 600000,
+        'qualities': ['original', '1080p', '720p', '480p']};
+      Map<String, dynamic> converted(String quality) => {
+        'type': 'stream', 'id': 'film', 'kind': 'hls', 'streamId': 'a' * 32, 'segments': 150, 'segmentMs': 4000, 'durationMs': 600000,
+        'quality': quality, 'qualities': ['original', '1080p', '720p', '480p'],
+      };
+      late DateTime now;
+      late _FakePlayer player;
+      Future<void> playFor(int seconds) async {
+        for (var i = 0; i < seconds; i++) {
+          now = now.add(const Duration(seconds: 1));
+          player.positionMs += 1000;
+          player.positions.add(Duration(milliseconds: player.positionMs));
+        }
+        await pumpEventQueue();
+      }
+
+      Future<void> stall(Duration length) async {
+        player.bufferings.add(true);
+        await pumpEventQueue();
+        now = now.add(length);
+        player.bufferings.add(false);
+        await pumpEventQueue();
+      }
+
+      test('stalls while the link is down step nothing down, and the relay then gets the away quality', () async {
+        now = DateTime(2026, 12, 6, 20);
+        await withClock(Clock(() => now), () async {
+          final pc = link()..status = const LinkStatus(LinkPhase.connected, path: NetworkPath.home);
+          player = _FakePlayer();
+          final playback = PhonePlayback(link: pc, createPlayer: () => player);
+          pc.answer = (type, fields) async => fields['quality'] == 'auto' ? file() : converted(fields['quality'] as String);
+          await playback.watch('film');
+          player.playing = true;
+          player.positionMs = 60000;
+          await playFor(10);
+          // The Wi-Fi goes: the link is down while the player runs out of data, twice.
+          pc.status = const LinkStatus(LinkPhase.connecting);
+          await pumpEventQueue();
+          await stall(const Duration(seconds: 4));
+          await playFor(5);
+          await stall(const Duration(seconds: 4));
+          expect(pc.asked, hasLength(1));
+          expect(playback.autoQuality, isNull);
+          // It comes back through the relay: the conversion a video starts with away from home.
+          pc.status = const LinkStatus(LinkPhase.connected, path: NetworkPath.relayed);
+          await pumpEventQueue();
+          expect(pc.asked, hasLength(2));
+          expect(pc.asked.last.$2, allOf(containsPair('quality', '720p'), containsPair('network', 'relayed')));
+          // Nor do stalls just after it came back.
+          await playFor(3);
+          await stall(const Duration(seconds: 3));
+          await playFor(2);
+          await stall(const Duration(seconds: 3));
+          expect(pc.asked, hasLength(2));
+          expect(playback.autoQuality, isNull);
+          playback.dispose();
+        });
+      });
+
+      test('a step down taken at home is no more than the away quality once away', () async {
+        now = DateTime(2026, 12, 6, 20);
+        await withClock(Clock(() => now), () async {
+          final pc = link()..status = const LinkStatus(LinkPhase.connected, path: NetworkPath.home);
+          player = _FakePlayer();
+          final playback = PhonePlayback(link: pc, createPlayer: () => player);
+          pc.answer = (type, fields) async => fields['quality'] == 'auto' ? file() : converted(fields['quality'] as String);
+          await playback.watch('film');
+          player.playing = true;
+          player.positionMs = 60000;
+          await playFor(20);
+          await stall(const Duration(seconds: 3));
+          await playFor(20);
+          await stall(const Duration(seconds: 3));
+          // At home, one level down from the file.
+          expect(pc.asked.last.$2, allOf(containsPair('quality', '1080p'), containsPair('network', 'home')));
+          expect(playback.autoQuality, '1080p');
+          pc.status = const LinkStatus(LinkPhase.connected, path: NetworkPath.relayed);
+          await pumpEventQueue();
+          await playback.playEpisode(const EpisodeStep(id: 'next', title: 'Episode 2'));
+          expect(pc.asked.last.$2, allOf(containsPair('id', 'next'), containsPair('quality', '720p')));
+          playback.dispose();
+        });
+      });
+    });
+  });
 }
 
 // A player that opens nothing: it remembers what it was asked to open, and says it is wherever the test puts it.
@@ -1219,12 +1410,16 @@ class _FakePlayer extends Fake implements Player {
   final List<bool> openedPlaying = [];
   int durationMs = 0;
   final StreamController<bool> completes = StreamController<bool>.broadcast();
+  // Whether it waits for data, as libmpv says.
+  bool buffering = false;
+  final StreamController<bool> bufferings = StreamController<bool>.broadcast();
 
   @override
   PlayerState get state => PlayerState(
     position: Duration(milliseconds: positionMs),
     duration: Duration(milliseconds: durationMs),
     playing: playing,
+    buffering: buffering,
     tracks: Tracks(audio: audio),
     track: Track(subtitle: SubtitleTrack(subtitleSet.lastOrNull ?? 'no', null, null)),
   );
@@ -1232,7 +1427,7 @@ class _FakePlayer extends Fake implements Player {
   @override
   late final PlayerStream stream = PlayerStream(
     const Stream.empty(), const Stream.empty(), completes.stream, positions.stream, const Stream.empty(),
-    const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
+    const Stream.empty(), const Stream.empty(), const Stream.empty(), bufferings.stream, const Stream.empty(),
     const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),
     const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), listed.stream,
     const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(), const Stream.empty(),

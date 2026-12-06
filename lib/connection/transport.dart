@@ -62,6 +62,31 @@ abstract class PeerLink {
 /// Makes a [PeerLink] with the room server's STUN and TURN servers, as libdatachannel URLs (see `toIceServerUrls`).
 typedef PeerFactory = Future<PeerLink> Function(List<String> iceServers, bool forceRelay);
 
+/// A media link (PHONE-REMOTE.md, "Media links"): another peer connection to the PC beside a link, with only a `media-v1`
+/// channel, signaled on the link's own `remote-v1` channel.
+abstract class MediaLane {
+  /// Creates the offer, sets it as the local description and returns its SDP.
+  Future<String> createOffer();
+  Future<void> setAnswer(String sdp);
+  Future<void> addRemoteCandidate(String candidate, String? mid);
+
+  /// Sends a text message on its media channel.
+  void sendMedia(String text);
+  Future<void> close();
+
+  /// A local ICE candidate line (without `a=`) and its media id.
+  void Function(String candidate, String mid)? onLocalCandidate;
+  void Function()? onOpen;
+  void Function(Uint8List data)? onBinary;
+  void Function(String text)? onText;
+
+  /// The media link is gone (its channel closed, or ICE failed or stayed disconnected). Called at most once.
+  void Function()? onClosed;
+}
+
+/// Makes a [MediaLane] with the same servers and relay setting as the link beside it.
+typedef MediaLaneFactory = Future<MediaLane> Function(List<String> iceServers, bool forceRelay);
+
 /// Classifies a candidate pair by the two candidates' types and addresses.
 NetworkPath classifyPath(String? localType, String? remoteType, {String? localAddress, String? remoteAddress}) {
   if (localType == null || remoteType == null) return NetworkPath.unknown;

@@ -88,6 +88,7 @@ Future<void> main(List<String> args) async {
       identity: identity,
       connectSocket: WebSocketSignaling.connect,
       createPeer: WebRtcPeerLink.create,
+      createMediaLane: WebRtcMediaLane.create,
       // The PC's own home-network socket, with a cap on what it may send (LanSignaling).
       connectLanSocket: LanSignaling.connect,
       localNetwork: localNetwork,
@@ -138,6 +139,7 @@ Future<void> _runLoopback(List<String> args) async {
       // As the app does: the PC's own home-network socket with its cap on what it may send.
       connectLanSocket: LanSignaling.connect,
       createPeer: WebRtcPeerLink.create,
+      createMediaLane: WebRtcMediaLane.create,
       onPaired: onPaired,
       onPcName: onPcName,
     ),

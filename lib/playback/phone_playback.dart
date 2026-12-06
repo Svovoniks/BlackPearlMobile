@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 
@@ -90,6 +91,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
       _shuffleOrder = shuffleOrder ?? ShuffleOrder() {
     // While the phone waits for an answer, new reads hold back for up to 4 seconds; the player plays from its cache.
     this.proxy = proxy ?? MediaProxy(reader: () => link.media, onLost: _streamLost, beforeRead: () => link.answered(const Duration(seconds: 4)));
+    _linkWasUp = link.status.isConnected;
+    link.addListener(_networkChanged);
   }
 
   final RemoteLink link;
@@ -242,11 +245,13 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
       _setPending(PendingSwitch.quality(quality));
     }
     final StreamInfo? info;
+    String? askedOn;
     _asking++;
     try {
       // The link may be coming back, as after the app was in the background: wait for it a while.
       if (!link.status.isConnected) await _whenConnected(const Duration(seconds: 20));
       if (attempt != _opening) return false;
+      askedOn = _network;
       final reply = await link.ask('watch', {
         'id': id,
         'quality': quality ?? (_network == 'home' ? 'auto' : awayQuality),
@@ -324,6 +329,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
       _tracksCarried = pickedAudio != null || pickedSubtitle != null;
     }
     _stream = info;
+    _streamNetwork = askedOn;
+    if (!replacing) _stalls.clear();
     final asked = quality;
     convertOffer.value = offerConversion && info.convertible && asked != null && asked != 'original' ? ConvertOffer(asked) : null;
     // Another video's answer says what comes next; another stream of this one keeps the list the player follows, unless
@@ -598,6 +605,155 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   String? _lastRefusal;
   bool _recovering = false;
 
+  // ---- A quality that follows the link ----
+  //
+  // At home the phone asks for the file itself, and away from home for a conversion. A video that started at home and
+  // goes on away from it (the Wi-Fi gone, a VPN turned on) moves to the conversion it would have started with. And a
+  // video that keeps running out of data steps down a quality, as long as its quality wasn't picked by hand; the next
+  // episodes of the viewing open at that quality too.
+
+  // The network the stream on screen was asked for on, the quality this viewing stepped down to, the stalls of the video
+  // on screen in the last while, and when it last stepped down.
+  String? _streamNetwork;
+  String? _autoQuality;
+  final List<DateTime> _stalls = [];
+  DateTime? _steppedAt;
+  // Where the player was, and when, to tell a seek from playing on; when it last jumped; and the stall under way.
+  int _lastPosition = 0;
+  DateTime _lastPositionAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _jumpedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime? _stallStarted;
+  Timer? _stallTimer;
+  // When the link last came back. A video that stops while the link is down, or just after it came back, isn't slow:
+  // it waits for the link, and recovery takes care of it.
+  bool _linkWasUp = false;
+  DateTime _linkUpAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static const Duration _afterLinkUp = Duration(seconds: 10);
+
+  /// Stalls this long or longer, two in [stallWindow], or one of [longStall], step the quality down.
+  @visibleForTesting
+  static const Duration shortStall = Duration(milliseconds: 1500), longStall = Duration(seconds: 8), stallWindow = Duration(minutes: 2);
+
+  /// The quality the viewing stepped down to on its own, if it did.
+  String? get autoQuality => _autoQuality;
+
+  bool get _canSwitchOnItsOwn =>
+      _stream != null &&
+      _player != null &&
+      _chosenQuality == null &&
+      _phase == PhonePlaybackPhase.playing &&
+      pending.value == null &&
+      _asking == 0 &&
+      _stalledAt == null &&
+      !_switching &&
+      !_handedOver &&
+      !_recovering;
+
+  // A recovery opens the quality that played, unless the file itself played and the link has left home since: then the
+  // conversion it would have started with away from home, as [_networkChanged] would have switched to.
+  String _recoveryQuality(StreamInfo stream) {
+    if (_chosenQuality != null || stream.hls || _network == 'home' || awayQuality == 'original') return stream.quality;
+    final away = _automaticQuality ?? _awayStart;
+    return stream.qualities.contains(away) ? away : stream.quality;
+  }
+
+  // What a video starts with away from home.
+  String get _awayStart => awayQuality == 'auto' ? '720p' : awayQuality;
+
+  // The lower of two qualities.
+  static const _qualityOrder = ['original', '1080p', '720p', '480p'];
+  static String _lowerOf(String a, String b) => _qualityOrder.indexOf(b) > _qualityOrder.indexOf(a) ? b : a;
+
+  // The quality this viewing stepped down to, but away from home never above what a video starts with there: a step
+  // taken at home, from the file to 1080p, is still too much for a relay.
+  String? get _automaticQuality {
+    final stepped = _autoQuality;
+    if (stepped == null || _network == 'home' || awayQuality == 'original') return stepped;
+    return _lowerOf(stepped, _awayStart);
+  }
+
+  // Whether a video running out of data now says anything about the link's speed.
+  bool get _linkSteady => link.status.isConnected && clock.now().difference(_linkUpAt) >= _afterLinkUp;
+
+  void _forgetStall() {
+    _stallTimer?.cancel();
+    _stallTimer = null;
+    _stallStarted = null;
+  }
+
+  void _networkChanged() {
+    final up = link.status.isConnected;
+    if (up && !_linkWasUp) _linkUpAt = clock.now();
+    // A stall that began before the link went down isn't the link being slow either.
+    if (!up) _forgetStall();
+    _linkWasUp = up;
+    final stream = _stream;
+    final was = _streamNetwork;
+    if (stream == null || was == null || !link.status.isConnected || link.status.path == NetworkPath.unknown) return;
+    final now = _network;
+    if (now == was) return;
+    _streamNetwork = now;
+    // Only leaving home changes what is asked for: away from home a conversion, where at home the file itself.
+    if (was != 'home' || stream.hls || awayQuality == 'original' || !_canSwitchOnItsOwn) return;
+    final quality = _automaticQuality ?? _awayStart;
+    if (!stream.qualities.contains(quality)) return;
+    Trail.note('playback', 'left home', {'network': now, 'quality': quality});
+    unawaited(watch(stream.id, quality: quality, startAt: _positionOf(_player!)));
+  }
+
+  void _watchPosition(Duration position) {
+    final now = clock.now(), ms = position.inMilliseconds;
+    final expected = _lastPosition + now.difference(_lastPositionAt).inMilliseconds * 2;
+    if (ms < _lastPosition - 1000 || ms > expected + 2500) _jumpedAt = now;
+    _lastPosition = ms;
+    _lastPositionAt = now;
+  }
+
+  void _bufferingChanged(Player player, bool buffering) {
+    if (!identical(player, _player)) return;
+    final now = clock.now();
+    if (buffering) {
+      // Data running out while it plays, not a seek's wait, a video still opening, or the link gone or just back.
+      if (!player.state.playing || !_positionKnown || _switching || now.difference(_jumpedAt) < const Duration(seconds: 5) || !_linkSteady) {
+        _forgetStall();
+        return;
+      }
+      _stallStarted = now;
+      _stallTimer?.cancel();
+      _stallTimer = Timer(longStall, () => _stalled(longStall));
+      return;
+    }
+    _stallTimer?.cancel();
+    final started = _stallStarted;
+    _stallStarted = null;
+    if (started != null && now.difference(started) >= shortStall && now.difference(started) < longStall) _stalled(now.difference(started));
+  }
+
+  void _stalled(Duration length) {
+    _stallStarted = null;
+    final stream = _stream;
+    if (stream == null || _chosenQuality != null || !_linkSteady) return;
+    final now = clock.now();
+    _stalls
+      ..add(now)
+      ..removeWhere((at) => now.difference(at) > stallWindow);
+    Trail.note('playback', 'stalled', {'seconds': length.inMilliseconds ~/ 1000, 'quality': stream.quality, 'network': _network});
+    if (length < longStall && _stalls.length < 2) return;
+    final steppedAt = _steppedAt;
+    if (steppedAt != null && now.difference(steppedAt) < const Duration(seconds: 45)) return;
+    final at = stream.qualities.indexOf(stream.quality);
+    if (at < 0 || at + 1 >= stream.qualities.length || !_canSwitchOnItsOwn) return;
+    var lower = stream.qualities[at + 1];
+    // Away from home, the file steps straight down to what a video starts with there.
+    if (_network != 'home' && awayQuality != 'original' && stream.qualities.contains(_awayStart)) lower = _lowerOf(lower, _awayStart);
+    _steppedAt = now;
+    _stalls.clear();
+    _autoQuality = lower;
+    Trail.note('playback', 'quality lowered', {'from': stream.quality, 'to': lower, 'network': _network});
+    _say('The connection is slow: switching to ${qualityLabel(lower)}.');
+    unawaited(watch(stream.id, quality: lower, startAt: _positionOf(_player!)));
+  }
+
   /// Opens the same video again at another quality, from where it is now.
   Future<void> changeQuality(String quality) async {
     final current = _stream;
@@ -707,7 +863,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _recovering = true;
     final bool ok;
     try {
-      ok = await watch(stream.id, quality: stream.quality, startAt: _stalledAt);
+      ok = await watch(stream.id, quality: _recoveryQuality(stream), startAt: _stalledAt);
     } finally {
       _recovering = false;
     }
@@ -786,6 +942,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
       // Not the old stream's, while another of this video opens: until the new one has said where it is, the player is at
       // the place it opened at (media_kit reports 0:00 meanwhile).
       if (position > Duration.zero && identical(player, _player) && !_switching) {
+        _watchPosition(position);
         _newPosition(position);
         _positionKnown = true;
         _syncAudio(moved: true);
@@ -795,6 +952,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
         }
       }
     }));
+    _subscriptions.add(player.stream.buffering.listen((buffering) => _bufferingChanged(player, buffering)));
     _subscriptions.add(player.stream.videoParams.listen((params) {
       if ((params.dw ?? 0) <= 0 || heldPicture.value == null || _switching) return;
       // The same size as the held picture: nothing starts again.
@@ -1103,7 +1261,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   Future<bool> playListed(LibraryEntry entry, QueueRef? queue) async {
     final step = EpisodeStep.ofEntry(entry, inQueue: queue != null);
     if (pending.value?.episode?.id == step.id) return false;
-    return watch(step.id, quality: _chosenQuality, convertAnyway: _chosenAnyway, step: step, queue: queue?.at(entry.index));
+    return watch(step.id, quality: _chosenQuality ?? _automaticQuality, convertAnyway: _chosenAnyway, step: step, queue: queue?.at(entry.index));
   }
 
   /// Whether Previous goes back to the start of this video rather than to the episode before: once it has played more
@@ -1144,7 +1302,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   Future<bool> playEpisode(EpisodeStep step) async {
     if (pending.value?.episode?.id == step.id) return false;
     final followed = _followed;
-    return watch(step.id, quality: _chosenQuality, convertAnyway: _chosenAnyway, step: step, queue: followed != null && step.queueIndex != null ? followed.at(step.queueIndex) : null);
+    return watch(step.id, quality: _chosenQuality ?? _automaticQuality, convertAnyway: _chosenAnyway, step: step, queue: followed != null && step.queueIndex != null ? followed.at(step.queueIndex) : null);
   }
 
   /// The next episode, offered when this one ends.
@@ -1693,6 +1851,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _setPending(null, notify: false);
     _switching = false;
     _chosenQuality = null;
+    _autoQuality = null;
+    _stalls.clear();
     _chosenAnyway = false;
     _tracksCarried = _subtitlesToFollow = false;
     _chosenAudio = null;
@@ -1833,6 +1993,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
 
   @override
   void dispose() {
+    link.removeListener(_networkChanged);
+    _stallTimer?.cancel();
     audio?.done(this);
     _endRecovery();
     _opening++;

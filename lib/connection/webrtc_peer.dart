@@ -139,6 +139,94 @@ class WebRtcPeerLink extends PeerLink {
     } catch (_) {}
   }
 }
+/// [MediaLane] over libdatachannel: a peer connection with only a `media-v1` channel.
+class WebRtcMediaLane extends MediaLane {
+  WebRtcMediaLane._(this._pc, this._media) {
+    _media.onOpen = () => onOpen?.call();
+    _media.onClosed = _finish;
+    _media.onBinary = (data) => onBinary?.call(data);
+    _media.onText = (text) => onText?.call(text);
+    _pc.onCandidate = (candidate, mid) {
+      final line = candidate.startsWith('a=') ? candidate.substring(2) : candidate;
+      if (line.isEmpty) return;
+      onLocalCandidate?.call(line, mid.isEmpty ? '0' : mid);
+    };
+    _pc.onDescription = (sdp, type) {
+      final waiting = _description;
+      if (waiting != null && !waiting.isCompleted) waiting.complete(sdp);
+    };
+    _pc.onState = (state) {
+      switch (state) {
+        case RtcState.failed || RtcState.closed:
+          _finish();
+        case RtcState.disconnected:
+          _disconnectTimer ??= Timer(const Duration(seconds: 6), _finish);
+        case RtcState.connected:
+          _disconnectTimer?.cancel();
+          _disconnectTimer = null;
+        default:
+          break;
+      }
+    };
+  }
+
+  static Future<MediaLane> create(List<String> iceServers, bool forceRelay) async {
+    final pc = RtcPeer.create(iceServers: iceServers, relayOnly: forceRelay);
+    try {
+      return WebRtcMediaLane._(pc, pc.createChannel(mediaLabel));
+    } catch (_) {
+      unawaited(pc.close());
+      rethrow;
+    }
+  }
+
+  final RtcPeer _pc;
+  final RtcChannel _media;
+  Completer<String>? _description;
+  Timer? _disconnectTimer;
+  bool _finished = false;
+
+  void _finish() {
+    if (_finished) return;
+    _finished = true;
+    _disconnectTimer?.cancel();
+    onClosed?.call();
+  }
+
+  @override
+  Future<String> createOffer() async {
+    final description = _description = Completer<String>();
+    await _pc.setLocalDescription('offer');
+    return description.future.timeout(WebRtcPeerLink.offerTimeout);
+  }
+
+  @override
+  Future<void> setAnswer(String sdp) => _pc.setRemoteDescription(sdp, 'answer');
+
+  @override
+  Future<void> addRemoteCandidate(String candidate, String? mid) =>
+      _pc.addRemoteCandidate(candidate.startsWith('a=') ? candidate.substring(2) : candidate, mid);
+
+  @override
+  void sendMedia(String text) {
+    if (!_finished) _media.sendText(text);
+  }
+
+  @override
+  Future<void> close() async {
+    _finished = true;
+    _disconnectTimer?.cancel();
+    onLocalCandidate = null;
+    onOpen = null;
+    onBinary = null;
+    onText = null;
+    onClosed = null;
+    try {
+      await _pc.close();
+    } catch (_) {}
+  }
+}
+
 /// [SignalingSocket] over web_socket_channel.
 class WebSocketSignaling implements SignalingSocket {
   WebSocketSignaling._(this._channel) : messages = _channel.stream.where((frame) => frame is String).cast<String>();

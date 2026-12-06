@@ -102,6 +102,35 @@ class FakePeer extends PeerLink {
   void lose() => onClosed?.call('gone');
 }
 
+/// A media link the test plays the PC's side of.
+class FakeLane extends MediaLane {
+  FakeLane(this.iceServers, this.forceRelay);
+  final List<String> iceServers;
+  final bool forceRelay;
+  String? answer;
+  final List<(String, String?)> remoteCandidates = [];
+  final List<Map<String, dynamic>> sent = [];
+  bool closed = false;
+
+  @override
+  Future<String> createOffer() async {
+    onLocalCandidate?.call('candidate:7 1 UDP 1 203.0.113.9 40000 typ relay', '0');
+    return 'v=0 lane offer';
+  }
+
+  @override
+  Future<void> setAnswer(String sdp) async => answer = sdp;
+  @override
+  Future<void> addRemoteCandidate(String candidate, String? mid) async => remoteCandidates.add((candidate, mid));
+  @override
+  void sendMedia(String text) => sent.add(jsonDecode(text) as Map<String, dynamic>);
+  @override
+  Future<void> close() async => closed = true;
+
+  void open() => onOpen?.call();
+  void lose() => onClosed?.call();
+}
+
 const pcId = '0123456789ABCDEF0123456789ABCDEF';
 const phoneId = 'a1b2c3d4e5f60718a1b2c3d4e5f60718';
 // Made-up keys with a visible pattern; nothing here is a real credential.
@@ -109,9 +138,16 @@ final secret = hexOf(List.generate(32, (i) => i * 7 % 256));
 final code = hexOf(List.generate(16, (i) => 200 - i));
 
 class Harness {
-  Harness(LinkTarget target, {Duration linkSilence = const Duration(seconds: 25)}) {
+  Harness(LinkTarget target, {Duration linkSilence = const Duration(seconds: 25), bool mediaLinks = false}) {
     connection = RemoteConnection(
       linkSilence: linkSilence,
+      createMediaLane: mediaLinks
+          ? (servers, relay) async {
+              final lane = FakeLane(servers, relay);
+              lanes.add(lane);
+              return lane;
+            }
+          : null,
       target: target,
       identity: const PhoneIdentity(appVersion: '1.2.3', device: 'Test phone'),
       connectSocket: (uri) async {
@@ -133,6 +169,7 @@ class Harness {
   final List<Uri> uris = [];
   final List<FakeSocket> sockets = [];
   final List<FakePeer> peers = [];
+  final List<FakeLane> lanes = [];
   final List<PairedPc> paired = [];
 
   FakeSocket get socket => sockets.last;
@@ -728,6 +765,126 @@ void main() {
       expect(second.closed, isFalse);
       expect(h.sockets.single.closed, isFalse);
       h.connection.dispose();
+    });
+  });
+
+  group('media links (PHONE-REMOTE.md, "Media links")', () {
+    // Links up over [path] with a PC whose welcome lists [features].
+    void link(FakeAsync async, Harness h, NetworkPath path, List<String> features) {
+      h.connection.start();
+      async.flushMicrotasks();
+      h.socket.receive({'type': 'remote-welcome', 'data': '{"iceServers":["stun:stun.example.com:3478"],"forceRelay":true}'});
+      h.socket.receive({'type': 'remote-online'});
+      async.flushMicrotasks();
+      h.pcSignal(secret, phoneId, h.socket.signals().first.session, 'sdp', jsonEncode({'type': 'answer', 'sdp': 'v=0'}));
+      async.flushMicrotasks();
+      h.peer.currentPath = path;
+      h.peer.open();
+      h.peer.onMediaOpen?.call();
+      h.peer.receive({'type': 'welcome', 'protocol': 1, 'pc': 'Living room', 'features': features});
+      async.flushMicrotasks();
+    }
+
+    List<Map<String, dynamic>> signals(FakePeer peer) => peer.sent.where((m) => m['type'] == 'media-link').toList();
+
+    test('away from home the phone opens four, signaled on the link, and reads video on them', () {
+      fakeAsync((async) {
+        final h = Harness(pairedTarget, mediaLinks: true);
+        link(async, h, NetworkPath.relayed, ['ping', 'media-links']);
+        expect(h.lanes, hasLength(4));
+        expect(h.lanes.first.iceServers, ['stun:stun.example.com:3478']);
+        expect(h.lanes.first.forceRelay, isTrue, reason: 'made as the link was');
+        final sent = signals(h.peer);
+        expect(sent.where((m) => m['sdp'] == 'v=0 lane offer').map((m) => m['link']), [1, 2, 3, 4]);
+        expect(sent.where((m) => m['link'] == 1).toList(), [
+          {'type': 'media-link', 'link': 1, 'sdp': 'v=0 lane offer'},
+          {'type': 'media-link', 'link': 1, 'candidate': 'candidate:7 1 UDP 1 203.0.113.9 40000 typ relay', 'mid': '0'},
+        ], reason: 'candidates found before the offer is out wait for it: the PC knows no media link until its offer');
+
+        // A candidate before the answer waits for it.
+        h.peer.receive({'type': 'media-link', 'link': 1, 'candidate': 'candidate:3 1 UDP 1 198.51.100.4 5000 typ relay', 'mid': '0'});
+        async.flushMicrotasks();
+        expect(h.lanes[0].remoteCandidates, isEmpty);
+        h.peer.receive({'type': 'media-link', 'link': 1, 'sdp': 'v=0 lane answer'});
+        async.flushMicrotasks();
+        expect(h.lanes[0].answer, 'v=0 lane answer');
+        expect(h.lanes[0].remoteCandidates, [('candidate:3 1 UDP 1 198.51.100.4 5000 typ relay', '0')]);
+
+        // Open, it carries the reads, and the link's own channel none.
+        h.lanes[0].open();
+        h.lanes[1].open();
+        final media = h.connection.media!;
+        expect(media.lanes, 2);
+        final reads = [for (var i = 0; i < 4; i++) media.read('file/x', i * 10, 10)];
+        expect(h.lanes[0].sent.map((m) => m['offset']), [0, 20]);
+        expect(h.lanes[1].sent.map((m) => m['offset']), [10, 30]);
+        expect(h.peer.sent.where((m) => m['type'] == 'read'), isEmpty);
+        // Nothing holds back reads for an answer while video doesn't share the link's connection.
+        var answered = false;
+        h.connection.ask('browse', {}).ignore();
+        h.connection.answered(const Duration(seconds: 4)).then((_) => answered = true);
+        async.flushMicrotasks();
+        expect(answered, isTrue);
+        for (final read in reads) {
+          read.future.ignore();
+        }
+        h.connection.dispose();
+        async.flushMicrotasks();
+        expect(h.lanes.every((lane) => lane.closed), isTrue);
+      });
+    });
+
+    test('one the PC closes is opened again, and one that fails later each time', () {
+      fakeAsync((async) {
+        final h = Harness(pairedTarget, mediaLinks: true);
+        // Without pings, so the link stays up however long the test waits.
+        link(async, h, NetworkPath.away, ['media-links']);
+        expect(h.lanes, hasLength(4));
+        h.lanes[0].open();
+        h.peer.receive({'type': 'media-link', 'link': 1, 'closed': true});
+        async.flushMicrotasks();
+        expect(h.lanes[0].closed, isTrue);
+        expect(signals(h.peer).where((m) => m['close'] == true), isEmpty, reason: 'the PC closed it; nothing to tell it');
+        async.elapse(const Duration(seconds: 6));
+        expect(h.lanes, hasLength(5));
+        expect(signals(h.peer).where((m) => m['sdp'] != null).last['link'], 1);
+        // Never opening in time counts as a failure; the link closes it and tells the PC.
+        async.elapse(const Duration(seconds: 25));
+        expect(signals(h.peer).where((m) => m['close'] == true).map((m) => m['link']), containsAll([1, 2, 3, 4]));
+        final before = h.lanes.length;
+        async.elapse(const Duration(seconds: 30));
+        expect(h.lanes.length, greaterThan(before), reason: 'tried again after a wait');
+        h.connection.dispose();
+        async.flushMicrotasks();
+      });
+    });
+
+    test('none at home, nor with a PC that takes none; and they close when the phone comes home', () {
+      fakeAsync((async) {
+        final home = Harness(pairedTarget, mediaLinks: true);
+        link(async, home, NetworkPath.home, ['ping', 'media-links']);
+        async.elapse(const Duration(seconds: 30));
+        expect(home.lanes, isEmpty);
+        home.connection.dispose();
+
+        final older = Harness(pairedTarget, mediaLinks: true);
+        link(async, older, NetworkPath.relayed, ['ping']);
+        async.elapse(const Duration(seconds: 30));
+        expect(older.lanes, isEmpty);
+        older.connection.dispose();
+
+        final moving = Harness(pairedTarget, mediaLinks: true);
+        link(async, moving, NetworkPath.away, ['ping', 'media-links']);
+        expect(moving.lanes, hasLength(4));
+        moving.peer.currentPath = NetworkPath.home;
+        async.elapse(const Duration(seconds: 11));
+        expect(moving.lanes.every((lane) => lane.closed), isTrue);
+        expect(signals(moving.peer).where((m) => m['close'] == true).map((m) => m['link']), [1, 2, 3, 4]);
+        async.elapse(const Duration(seconds: 60));
+        expect(moving.lanes, hasLength(4), reason: 'none opened again at home');
+        moving.connection.dispose();
+        async.flushMicrotasks();
+      });
     });
   });
 

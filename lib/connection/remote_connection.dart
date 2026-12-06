@@ -100,6 +100,8 @@ class RemoteConnection extends RemoteLink {
     required this.connectSocket,
     this.connectLanSocket,
     required this.createPeer,
+    this.createMediaLane,
+    this.mediaLanes = 4,
     this.onPaired,
     this.onPcName,
     Random? random,
@@ -125,6 +127,10 @@ class RemoteConnection extends RemoteLink {
   /// Null uses [connectSocket].
   final SocketConnector? connectLanSocket;
   final PeerFactory createPeer;
+
+  /// Makes media links (PHONE-REMOTE.md, "Media links"); null opens none. [mediaLanes]: how many, away from home.
+  final MediaLaneFactory? createMediaLane;
+  final int mediaLanes;
 
   /// Called once the PC has paired this phone; the caller stores it. Later attempts use the new credentials.
   final void Function(PairedPc pc)? onPaired;
@@ -203,6 +209,10 @@ class RemoteConnection extends RemoteLink {
   bool _canStart = true;
   MediaReader? _media;
   bool _mediaOpen = false;
+  // Media links by number, the one to open again after one failed, and how many failed in a row before opening.
+  final Map<int, _Lane> _lanes = {};
+  Timer? _laneRetry;
+  int _laneFailures = 0;
   // Reports on the link (PHONE-REMOTE.md, "Measuring the link"): how the current one is being set up, the stretch of the
   // one that is up, and the PC app's version from its welcome.
   _ConnectTimes? _connectTimes;
@@ -296,7 +306,8 @@ class RemoteConnection extends RemoteLink {
 
   @override
   Future<void> answered(Duration limit) {
-    if (_requests.isEmpty) return Future.value();
+    // With media links open, video doesn't travel on the link's own connection: nothing to hold back for an answer.
+    if (_requests.isEmpty || _lanes.values.any((lane) => lane.open)) return Future.value();
     final done = Completer<void>();
     _quiet.add(done);
     return done.future.timeout(limit, onTimeout: () => _quiet.remove(done));
@@ -1152,6 +1163,8 @@ class RemoteConnection extends RemoteLink {
         final code = message['code'] is String ? message['code'] as String : 'failed';
         final text = message['message'] is String && (message['message'] as String).isNotEmpty ? message['message'] as String : "The PC couldn't do that.";
         _requests.remove((message['request'] as num).toInt())?.completeError(RemoteRequestException(code, text));
+      case 'media-link' when message['link'] is num:
+        _laneSignal((message['link'] as num).toInt(), message);
       case 'pong' when message['number'] is num:
         _linkStats?.pong((message['number'] as num).toInt(), clock.now());
       case 'sound':
@@ -1301,6 +1314,8 @@ class RemoteConnection extends RemoteLink {
           'link.path': _status.path.name,
           'link.network': _viaLan ? 'lan' : 'server',
           'link.end': end,
+          // Media links open as the stretch ended (PHONE-REMOTE.md, "Media links").
+          'link.media_links': '${_lanes.values.where((lane) => lane.open).length}',
           'pc.app': ?_pcApp,
         },
         measurements: window.measurements,
@@ -1313,9 +1328,166 @@ class RemoteConnection extends RemoteLink {
     final generation = _generation;
     if (peer == null || !_status.isConnected) return;
     final path = await peer.path();
-    if (generation != _generation || !_status.isConnected || path == _status.path) return;
-    Trail.note('link', 'path', {'path': path.name});
-    _setStatus(LinkStatus(LinkPhase.connected, path: path));
+    if (generation != _generation || !_status.isConnected) return;
+    if (path != _status.path) {
+      Trail.note('link', 'path', {'path': path.name});
+      _setStatus(LinkStatus(LinkPhase.connected, path: path));
+    }
+    _syncLanes();
+  }
+
+  // ---- Media links (PHONE-REMOTE.md, "Media links") ----
+  //
+  // Over a relay or the internet one connection's speed falls with the round trip: through a VPN it carried 0.6 Mbps
+  // where several together carry several times more. Away from home the phone opens [mediaLanes] more connections, with
+  // only a media channel each, and reads video on them, which also keeps video off the link's own connection, so its
+  // commands and answers never wait behind it. At home one connection is fast, and the phone opens none.
+
+  bool get _wantLanes =>
+      createMediaLane != null &&
+      _features.contains('media-links') &&
+      _status.isConnected &&
+      !_viaLan &&
+      _media != null &&
+      (_status.path == NetworkPath.away || _status.path == NetworkPath.relayed);
+
+  void _syncLanes() {
+    if (!_wantLanes) {
+      if (_lanes.isNotEmpty) {
+        Trail.note('link', 'media links closed', {'links': _lanes.length, 'path': _status.path.name});
+        for (final number in _lanes.keys.toList()) {
+          _laneGone(number, _lanes[number]!, tellPc: true, failed: false);
+        }
+      }
+      _laneRetry?.cancel();
+      _laneRetry = null;
+      return;
+    }
+    if (_laneRetry?.isActive ?? false) return;
+    for (var number = 1; number <= mediaLanes; number++) {
+      if (!_lanes.containsKey(number)) unawaited(_openLane(number));
+    }
+  }
+
+  Future<void> _openLane(int number) async {
+    final generation = _generation;
+    final peer = _peer, media = _media, factory = createMediaLane;
+    if (peer == null || media == null || factory == null) return;
+    final state = _lanes[number] = _Lane();
+    bool current() => generation == _generation && identical(_lanes[number], state);
+    final MediaLane lane;
+    try {
+      lane = await factory(_iceServers, _forceRelay);
+    } catch (_) {
+      if (current()) _laneGone(number, state, tellPc: false, failed: true);
+      return;
+    }
+    if (!current()) {
+      unawaited(lane.close());
+      return;
+    }
+    state.lane = lane;
+    // Candidates found before the offer is out wait for it: the PC knows no media link until its offer.
+    void sendCandidate(String candidate, String mid) => peer.send(jsonEncode({'type': 'media-link', 'link': number, 'candidate': candidate, 'mid': mid}));
+    lane.onLocalCandidate = (candidate, mid) {
+      if (!current()) return;
+      if (state.offered) {
+        sendCandidate(candidate, mid);
+      } else {
+        state.local.add((candidate, mid));
+      }
+    };
+    lane.onOpen = () {
+      if (!current()) return;
+      state.open = true;
+      state.timeout?.cancel();
+      _laneFailures = 0;
+      media.addLane(number, lane.sendMedia);
+      if (_lanes.values.where((other) => other.open).length == 1) Trail.note('link', 'media link open', {'path': _status.path.name});
+    };
+    // The video of a media link says nothing of the link itself, whose own pings check it.
+    lane.onBinary = (data) {
+      if (current()) media.onBinary(data);
+    };
+    lane.onText = (text) {
+      if (current()) media.onText(text);
+    };
+    lane.onClosed = () {
+      if (current()) _laneGone(number, state, tellPc: true, failed: !state.open);
+    };
+    // One that doesn't open in time is given up, and opened again later.
+    state.timeout = Timer(const Duration(seconds: 25), () {
+      if (current() && !state.open) _laneGone(number, state, tellPc: true, failed: true);
+    });
+    try {
+      final sdp = await lane.createOffer();
+      if (!current()) return;
+      peer.send(jsonEncode({'type': 'media-link', 'link': number, 'sdp': sdp}));
+      state.offered = true;
+      for (final (candidate, mid) in state.local) {
+        sendCandidate(candidate, mid);
+      }
+      state.local.clear();
+    } catch (_) {
+      if (current()) _laneGone(number, state, tellPc: false, failed: true);
+    }
+  }
+
+  void _laneSignal(int number, Map<String, dynamic> message) {
+    final state = _lanes[number];
+    final lane = state?.lane;
+    if (state == null || lane == null) return;
+    if (message['closed'] == true) {
+      _laneGone(number, state, tellPc: false, failed: !state.open);
+    } else if (message['sdp'] is String && !state.answered) {
+      state.answered = true;
+      unawaited(lane.setAnswer(message['sdp'] as String).then((_) {
+        for (final (candidate, mid) in state.early) {
+          unawaited(lane.addRemoteCandidate(candidate, mid).catchError((_) {}));
+        }
+        state.early.clear();
+      }, onError: (_) {
+        if (identical(_lanes[number], state)) _laneGone(number, state, tellPc: true, failed: true);
+      }));
+    } else if (message['candidate'] is String) {
+      final candidate = message['candidate'] as String, mid = message['mid'] is String ? message['mid'] as String : null;
+      if (state.answered && state.early.isEmpty) {
+        unawaited(lane.addRemoteCandidate(candidate, mid).catchError((_) {}));
+      } else {
+        state.early.add((candidate, mid));
+      }
+    }
+  }
+
+  // A media link closed or failed: its reads go on the others (or the link's own channel), and while media links are still
+  // wanted it is opened again, later after each one that failed to open.
+  void _laneGone(int number, _Lane state, {required bool tellPc, required bool failed}) {
+    if (!identical(_lanes[number], state)) return;
+    _lanes.remove(number);
+    state.timeout?.cancel();
+    _media?.removeLane(number);
+    final lane = state.lane;
+    if (lane != null) unawaited(lane.close());
+    if (tellPc) _peer?.send(jsonEncode({'type': 'media-link', 'link': number, 'close': true}));
+    if (failed) _laneFailures++;
+    if (!_wantLanes || (_laneRetry?.isActive ?? false)) return;
+    final seconds = min(120, 5 * (1 << min(_laneFailures, 5)));
+    if (failed && _laneFailures == 3) Trail.note('link', 'media links failing', {'path': _status.path.name});
+    final generation = _generation;
+    _laneRetry = Timer(Duration(seconds: seconds), () {
+      if (generation == _generation) _syncLanes();
+    });
+  }
+
+  void _closeLanes() {
+    _laneRetry?.cancel();
+    _laneRetry = null;
+    for (final state in _lanes.values) {
+      state.timeout?.cancel();
+      final lane = state.lane;
+      if (lane != null) unawaited(lane.close());
+    }
+    _lanes.clear();
   }
 
   // Failures that say nothing about the app: the phone has no internet, or the user removed it or let a code expire.
@@ -1373,6 +1545,8 @@ class RemoteConnection extends RemoteLink {
     _remoteDescriptionSet = false;
     _session = null;
     _mediaOpen = false;
+    _closeLanes();
+    _laneFailures = 0;
     _media?.close();
     _media = null;
     _failRequests('Lost the connection to the PC.');
@@ -1392,4 +1566,13 @@ class RemoteConnection extends RemoteLink {
     _status = status;
     notifyListeners();
   }
+}
+
+// A media link of the link up now (see [RemoteConnection._openLane]).
+class _Lane {
+  MediaLane? lane;
+  bool offered = false, answered = false, open = false;
+  Timer? timeout;
+  final List<(String, String)> local = [];
+  final List<(String, String?)> early = [];
 }
