@@ -186,7 +186,9 @@ class MediaProxy {
   //   past its end comes back empty. One piece at a time is read that way.
   // - With media links open, the length of any other piece is asked with a read of one byte on the link's own channel,
   //   which carries no video then, and the piece is read once it is known: so the reads on media links are all for
-  //   pieces the PC has, and none of them waits behind one it hasn't.
+  //   pieces the PC has, and none of them waits behind one it hasn't. A piece the player waits for is asked that way
+  //   too while none of its reads is out yet, as when every place is taken by the pieces before it: the PC starts
+  //   converting where it is asked, so it hears of the piece at once.
   // - Without media links, the others wait their turn: each is read as the first kind once the length of the one
   //   before it in the order above is known.
 
@@ -256,7 +258,6 @@ class MediaProxy {
 
   void _pump() {
     var free = _ahead - _reading.values.fold<int>(0, (sum, read) => sum + read.inFlight);
-    if (free <= 0) return;
     int rank(_PieceRead read) => read.waited ? 0 : (read.asked ? 1 : 2);
     final order = _reading.values.toList()..sort((a, b) => rank(a) != rank(b) ? rank(a) - rank(b) : a.index - b.index);
     final links = _links > 0;
@@ -270,10 +271,9 @@ class MediaProxy {
         // second: the PC converts those two together when it starts, so the second one's first read goes out with the
         // first one's.
         final turn = unknown == null || (read.index == 1 && unknown.index == 0 && read.stream.streamId == unknown.stream.streamId);
-        if (!turn || (links && !read.waited)) {
-          if (links && !read.measuring) _measure(read);
-          continue;
-        }
+        final reads = turn && (read.waited || !links);
+        if (links && !read.measuring && (!reads || (free <= 0 && read.next == 0))) _measure(read);
+        if (!reads) continue;
         most = unknown == null ? _guess(read) : _chunk;
         unknown ??= read;
       }

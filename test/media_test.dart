@@ -551,6 +551,48 @@ void main() {
         expect((await get(uri.resolve('p/6.ts'))).$3, pc.resources['stream/s1/6']);
       });
 
+      test('with every place taken by the first two pieces, the PC still hears at once where the video starts', () async {
+        // A PC answered by hand, with two media links: four reads may be in flight.
+        final sent = <(Object, Map<String, dynamic>)>[];
+        final reader = MediaReader(send: (text) => sent.add(('link', jsonDecode(text) as Map<String, dynamic>)));
+        for (final number in [1, 2]) {
+          reader.addLane(number, (text) => sent.add((number, jsonDecode(text) as Map<String, dynamic>)));
+        }
+        final proxy = MediaProxy(reader: () => reader, chunk: 128000, linkChunk: 64000, linkAhead: 2);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(stream);
+        List<(Object, Map<String, dynamic>)> reads(int piece) => [
+          for (final (on, message) in sent)
+            if (message['type'] == 'read' && message['resource'] == 'stream/s1/$piece') (on, message),
+        ];
+        void answer(Map<String, dynamic> read, int length) {
+          final at = read['offset'] as int;
+          final size = ((at + (read['count'] as int)).clamp(0, length) - at).clamp(0, length);
+          reader.onBinary(frame(read['id'] as int, 0, size, length, List.filled(size, 1)));
+        }
+
+        // It will start in piece 20. The first two pieces are long: more reads than may be in flight.
+        proxy.startingAt(uri, 81000);
+        await settle();
+        expect(reads(0).map((r) => r.$2['offset']), [0, 64000]);
+        expect(reads(1).map((r) => r.$2['offset']), [0]);
+        expect(reads(20), isEmpty);
+        answer(reads(0).first.$2, 300000);
+        await settle();
+        answer(reads(1).first.$2, 300001);
+        await settle();
+        // Both lengths known, the rest of the first piece has every place on the media links. The piece the video
+        // starts at is asked for all the same, with one byte on the link's own channel: the PC starts converting there
+        // while the first two pieces arrive, rather than after them.
+        expect(reads(0).where((r) => r.$1 != 'link').length + reads(1).where((r) => r.$1 != 'link').length, greaterThanOrEqualTo(5));
+        expect(reads(20), hasLength(1));
+        expect(reads(20).single.$1, 'link');
+        expect((reads(20).single.$2['offset'], reads(20).single.$2['count']), (0, 1));
+        // And so are the pieces after it, none of them on a media link.
+        expect(reads(21).map((r) => r.$1), ['link']);
+        expect(reads(24).map((r) => r.$1), ['link']);
+      });
+
       test('a conversion the PC let go of is reported for the piece the player asked for, not for those read ahead', () async {
         final pc = FakePc({'stream/s1/2': pattern(300002)});
         final lost = <StreamInfo>[];
