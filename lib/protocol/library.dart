@@ -26,6 +26,7 @@ class BrowseRequest {
     this.queue,
     this.episodesOf,
     this.unwatched = false,
+    this.missing = false,
   });
 
   final bool home;
@@ -45,6 +46,24 @@ class BrowseRequest {
   /// Every title not started yet, newest first, instead of a library listing (PCs that offer `unwatched`).
   final bool unwatched;
 
+  /// Missing and upcoming episodes and films too, as placeholders (PCs that offer `missing`).
+  final bool missing;
+
+  /// The same listing, with placeholders or without.
+  BrowseRequest withMissing(bool missing) => BrowseRequest(
+    home: home,
+    category: category,
+    query: query,
+    parentId: parentId,
+    season: season,
+    page: page,
+    seed: seed,
+    queue: queue,
+    episodesOf: episodesOf,
+    unwatched: unwatched,
+    missing: missing,
+  );
+
   BrowseRequest nextPage() => BrowseRequest(
     home: home,
     category: category,
@@ -56,6 +75,7 @@ class BrowseRequest {
     queue: queue,
     episodesOf: episodesOf,
     unwatched: unwatched,
+    missing: missing,
   );
 
   Map<String, dynamic> toJson() => {
@@ -69,6 +89,7 @@ class BrowseRequest {
     'queue': ?queue,
     'episodesOf': ?episodesOf,
     if (unwatched) 'unwatched': true,
+    if (missing) 'missing': true,
   };
 
   @override
@@ -83,9 +104,10 @@ class BrowseRequest {
       other.seed == seed &&
       other.queue == queue &&
       other.episodesOf == episodesOf &&
-      other.unwatched == unwatched;
+      other.unwatched == unwatched &&
+      other.missing == missing;
   @override
-  int get hashCode => Object.hash(home, category, query, parentId, season, page, seed, queue, episodesOf, unwatched);
+  int get hashCode => Object.hash(home, category, query, parentId, season, page, seed, queue, episodesOf, unwatched, missing);
 }
 
 /// One card in a library page.
@@ -109,7 +131,22 @@ class LibraryEntry {
     this.artwork,
     this.playable = false,
     this.index,
+    this.placeholder = false,
+    this.airDate,
   });
+
+  /// A missing or upcoming episode or film, or a show or season with no file at all, which PCs that offer `missing`
+  /// list when asked. It has nothing to play; Acquire can get it.
+  final bool placeholder;
+
+  /// A placeholder's air or release date, as `2024-01-05`.
+  final String? airDate;
+
+  /// A placeholder that hasn't aired yet.
+  bool get upcoming {
+    final date = DateTime.tryParse(airDate ?? '');
+    return placeholder && date != null && date.isAfter(DateTime.now());
+  }
 
   /// In a queue's or a show's list (BrowseRequest.queue, episodesOf): its place, which watch and play take back.
   final int? index;
@@ -170,6 +207,8 @@ class LibraryEntry {
     artwork: artwork,
     playable: playable,
     index: index,
+    placeholder: placeholder,
+    airDate: airDate,
   );
 
   static LibraryEntry? fromJson(Object? value) {
@@ -195,8 +234,10 @@ class LibraryEntry {
       positionMs: (number('positionMs') ?? 0).clamp(0, 1 << 50),
       watched: value['watched'] == true,
       artwork: optional('artwork'),
-      playable: value['playable'] == true,
+      playable: value['playable'] == true && value['placeholder'] != true,
       index: number('index'),
+      placeholder: value['placeholder'] == true,
+      airDate: optional('airDate'),
     );
   }
 }
