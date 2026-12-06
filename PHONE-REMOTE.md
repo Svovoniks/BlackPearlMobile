@@ -497,6 +497,10 @@ The phone follows the picture by asking where the player is, about once a second
 The PC answers at once from the thread that received it, with the position of the picture on screen (libVLC's
 position less the 60 ms it runs ahead of its output), so the phone can take half the round trip as the answer's time on
 the way. `source` names the video, as `stream.source` does: an answer about another video means its sound is on the way.
+It also asks as a `state` arrives, and when that state puts the player more than a second away from where the answers do
+(or playing while they say paused), it asks again every tenth of a second for up to two seconds until they agree: after a
+seek the state has the new place at once, but the clock moves only once libVLC has done it, and the sound would
+otherwise play on from the old place until the next second's question.
 The phone plays a few percent faster or slower to close a small gap and seeks for one over 200 ms; after a seek it
 waits for the sound of the new place to arrive and play before it looks at the gap again (unless the PC moves elsewhere
 meanwhile), and when it lands ahead of the picture with no sound of the place behind it, it pauses until the picture

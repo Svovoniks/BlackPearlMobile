@@ -165,7 +165,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     playback.upNext.removeListener(_upNextChanged);
     widget.settings?.removeListener(_syncShape);
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
-    unawaited(SystemChrome.setPreferredOrientations([]));
+    unawaited(_applyOrientations(const []));
     _hideTimer?.cancel();
     _rippleTimer?.cancel();
     _tapWindow?.cancel();
@@ -282,9 +282,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     unawaited(_applyOrientations(wanted));
   }
 
-  // A wide video turns over when the phone is turned over, even with auto-rotate off: Android's sensor landscape, as
-  // video players do, where Flutter's landscape keeps to one side while the rotation is locked. Elsewhere, as Flutter
-  // asks it.
+  // A wide video turns over when the phone is turned over, even with auto-rotate off: the app follows the phone's tilt
+  // itself (LandscapeEitherWay.kt), where Flutter's landscape keeps to one side while the rotation is locked. Elsewhere,
+  // as Flutter asks it. An activity that can't be asked now asks nothing of Flutter either; the next one asks again
+  // (_activityAttached).
   Future<void> _applyOrientations(List<DeviceOrientation> wanted) async {
     if (listEquals(wanted, landscapeOrientations)) {
       try {
@@ -296,8 +297,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       } on MissingPluginException {
         // Not on Android.
       }
+    } else {
+      // Following the phone's tilt ends now, not at its next reading, which a phone lying flat may never give. Not
+      // awaited, so Flutter's shape is sent at once, before anything a player opened next asks.
+      unawaited(_endLandscape());
     }
     await SystemChrome.setPreferredOrientations(wanted);
+  }
+
+  Future<void> _endLandscape() async {
+    try {
+      await _display.invokeMethod<void>('landscapeEnd');
+    } on PlatformException {
+      // No window to ask.
+    } on MissingPluginException {
+      // Not on Android.
+    }
   }
 
   // A new activity (after the old one went away while the player stayed open, as when the small window is closed)

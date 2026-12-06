@@ -306,6 +306,9 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
     _ticker = null;
     _clockTimer?.cancel();
     _clockTimer = null;
+    _chase?.cancel();
+    _chase = null;
+    _chaseUntil = 0;
     _clock.clear();
     _errorMs = null;
     _message = message;
@@ -397,7 +400,37 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
     }
     _wasConnected = connected;
     // A state follows every seek and pause on the PC: look where it is now rather than at the next second.
-    if (_wanted && connected && _now() - _lastClockAt > 300) unawaited(_askClock());
+    final stateAt = link.stateReceivedAt;
+    final freshState = stateAt != null && stateAt != _stateAt;
+    _stateAt = stateAt;
+    if (!_wanted || !connected) return;
+    if (freshState && _stateDisagrees()) {
+      // The state puts the PC elsewhere than its clock answers do: it skipped, and its clock, which libVLC moves only
+      // once the seek is done, can still answer with the old place for a moment after its state has the new one. Asked
+      // again shortly until they agree, so the sound goes there now rather than play on from the old place until the
+      // next second's question.
+      _chaseUntil = _now() + chaseMs;
+      unawaited(_askClock());
+    } else if (_now() - _lastClockAt > 300) {
+      unawaited(_askClock());
+    }
+  }
+
+  /// How long the clock is asked again and again after a state that disagrees with it, until it agrees.
+  static const chaseMs = 2000;
+
+  // When the last state handled arrived.
+  DateTime? _stateAt;
+
+  // Until when (on the steady clock) a state that disagreed with the clock is followed up; 0 when none.
+  int _chaseUntil = 0;
+  Timer? _chase;
+
+  // Whether the PC's state says it is elsewhere than its clock answers do, or plays while they say it is paused.
+  bool _stateDisagrees() {
+    final state = link.state, pc = _clock.positionAt(_now());
+    if (state == null || !state.media || pc == null) return false;
+    return state.playing != _clock.playing || (link.currentPositionMs() - pc).abs() > 1000;
   }
 
   // The PC no longer has the stream, or the link stayed down too long: ask for the sound again.
@@ -410,7 +443,24 @@ class PhoneSound extends ChangeNotifier implements AudioUser {
 
   Future<void>? _clockAsk;
   // One question at a time; asking again while one is out waits for that one.
-  Future<void> _askClock() => _clockAsk ??= _askClockNow().whenComplete(() => _clockAsk = null);
+  Future<void> _askClock() => _clockAsk ??= _askClockNow().whenComplete(() {
+    _clockAsk = null;
+    _followUp();
+  });
+
+  // After an answer that still disagrees with the PC's latest state, while that state is being followed up: asks again
+  // in a moment.
+  void _followUp() {
+    if (!_wanted || _chase != null) return;
+    if (_now() >= _chaseUntil || !_stateDisagrees()) {
+      _chaseUntil = 0;
+      return;
+    }
+    _chase = Timer(const Duration(milliseconds: 100), () {
+      _chase = null;
+      unawaited(_askClock());
+    });
+  }
 
   Future<void> _askClockNow() async {
     if (!_wanted || _askingClock || !link.status.isConnected) return;
