@@ -71,8 +71,7 @@ void main() {
     final releases = _Releases();
     final updater = AppUpdater(platform: releases, currentVersion: '0.4.0');
     await pump(tester, updater);
-    final button = find.text('Check for updates');
-    await tester.scrollUntilVisible(button, 200);
+    final button = find.text('Check');
     await tester.ensureVisible(button);
     await tester.pumpAndSettle();
     expect(find.text('BlackPearl Mobile 0.4.0'), findsOneWidget);
@@ -115,7 +114,65 @@ void main() {
   testWidgets('Settings has no update check where the app does not update itself', (tester) async {
     await pump(tester, null);
     await tester.pumpAndSettle();
-    expect(find.text('Check for updates'), findsNothing);
+    expect(find.text('Check'), findsNothing);
+    expect(find.textContaining('BlackPearl Mobile'), findsNothing);
+  });
+
+  testWidgets('Settings shows the PC in use, and Change opens the PCs', (tester) async {
+    var chose = 0;
+    tester.view.physicalSize = const Size(1080, 2340);
+    tester.view.devicePixelRatio = 2.75;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(),
+        home: SettingsScreen(
+          model: AppModel(store: PairedPcStore(MemorySecretStore()), connect: (_, {onPaired, onPcName}) => throw UnsupportedError('test')),
+          link: FakeRemoteLink(pcName: 'Living room PC', status: const LinkStatus(LinkPhase.connected, path: NetworkPath.home)),
+          onChoosePc: () => chose++,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Living room PC'), findsOneWidget);
+    await tester.tap(find.text('Change'));
+    expect(chose, 1);
+  });
+
+  testWidgets('Settings says what a setting does only when its ⓘ is tapped, in a sheet', (tester) async {
+    await pump(tester, null);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Off, each video opens in its own shape'), findsNothing);
+
+    await tester.tap(find.byTooltip('About Turn with the phone'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Off, each video opens in its own shape'), findsOneWidget);
+    await tester.tap(find.text('Got it'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Off, each video opens in its own shape'), findsNothing);
+  });
+
+  testWidgets('Settings picks the quality away from home from four, with no Automatic', (tester) async {
+    final store = MemorySettingsStore();
+    final settings = AppSettings(store);
+    await settings.load();
+    await pump(tester, null, settings: settings);
+    await tester.pumpAndSettle();
+    expect(settings.awayQuality, '720p');
+    for (final label in ['Original', '1080p', '720p', '480p']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.textContaining('Automatic'), findsNothing);
+
+    await tester.tap(find.text('480p'));
+    await tester.pumpAndSettle();
+    expect(settings.awayQuality, '480p');
+    final again = AppSettings(store);
+    await again.load();
+    expect(again.awayQuality, '480p');
+    await tester.tap(find.text('Original'));
+    await tester.pumpAndSettle();
+    expect(settings.awayQuality, 'original');
   });
 
   testWidgets('Settings turns following the phone in the player on and off, and keeps it', (tester) async {
@@ -124,13 +181,12 @@ void main() {
     await settings.load();
     expect(settings.followPhoneRotation, isFalse);
     await pump(tester, null, settings: settings);
-    final toggle = find.text('Turn the player with the phone');
-    // At the end of the list, where a shorter card would pull everything above it down.
-    await tester.drag(find.byType(ListView), const Offset(0, -3000));
+    final toggle = find.text('Turn with the phone');
+    await tester.ensureVisible(toggle);
     await tester.pumpAndSettle();
-    expect(find.textContaining('Off, each video opens in its own shape'), findsOneWidget);
     final where = tester.getCenter(toggle);
 
+    // The whole row flips it.
     await tester.tap(toggle);
     await tester.pumpAndSettle();
     expect(settings.followPhoneRotation, isTrue);
@@ -151,15 +207,13 @@ void main() {
     final settings = AppSettings(store);
     await settings.load();
     await pump(tester, null, settings: settings);
-    await tester.drag(find.byType(ListView), const Offset(0, -3000));
-    await tester.pumpAndSettle();
     final log = find.byKey(const ValueKey('app-log'));
-    // A fixed scroll lands it wherever the text above it ends; this brings it into view whatever that text says.
     await tester.ensureVisible(log);
     await tester.pumpAndSettle();
-    SwitchListTile tile() => tester.widget<SwitchListTile>(log);
+    Switch tile() => tester.widget<Switch>(find.descendant(of: log, matching: find.byType(Switch)));
     expect(find.text("Send the app's log"), findsOneWidget);
-    expect(find.textContaining('never titles, names or addresses'), findsOneWidget);
+    // What it sends is behind its ⓘ, not under it.
+    expect(find.textContaining('never titles, names or addresses'), findsNothing);
     expect(tile().value, isTrue);
     final where = tester.getCenter(log);
 
@@ -189,5 +243,29 @@ void main() {
     await tester.pumpAndSettle();
     expect(tile().value, isTrue);
     expect(tester.getCenter(log), where);
+  });
+
+  testWidgets('Settings fits a small phone with large text without overflowing', (tester) async {
+    tester.view.physicalSize = const Size(720, 1280);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(),
+        home: SettingsScreen(
+          model: AppModel(store: PairedPcStore(MemorySecretStore()), connect: (_, {onPaired, onPcName}) => throw UnsupportedError('test')),
+          link: FakeRemoteLink(pcName: 'A PC with a rather long name in the study', status: const LinkStatus(LinkPhase.connected, path: NetworkPath.home)),
+          onChoosePc: () {},
+          updater: AppUpdater(platform: _Releases(), currentVersion: '0.12.36'),
+        ),
+      ),
+    );
+    expect(MediaQuery.textScalerOf(tester.element(find.byType(SettingsScreen))).scale(10), 16);
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView), const Offset(0, -3000));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 }

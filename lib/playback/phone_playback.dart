@@ -83,7 +83,7 @@ class UpNextOffer {
 class PhonePlayback extends ChangeNotifier implements AudioUser {
   /// [shuffleOrder]: for tests, an order with a seeded random. [loadSubtitle]: for tests, in place of reading subtitles
   /// from the PC into libmpv.
-  PhonePlayback({required this.link, MediaProxy? proxy, Player Function()? createPlayer, this.awayQuality = 'auto', ShuffleOrder? shuffleOrder, SubtitleLoader? loadSubtitle, this.audio})
+  PhonePlayback({required this.link, MediaProxy? proxy, Player Function()? createPlayer, this.awayQuality = '720p', ShuffleOrder? shuffleOrder, SubtitleLoader? loadSubtitle, this.audio})
     : _createPlayer = createPlayer ?? _defaultPlayer,
       _loadSubtitleWith = loadSubtitle,
       // Tests' players are no libmpv to set options on.
@@ -106,7 +106,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   late final MediaProxy proxy;
   final Player Function() _createPlayer;
 
-  /// The quality asked for away from home: `auto`, `original`, `1080p`, `720p` or `480p`.
+  /// The quality asked for away from home: `original`, `1080p`, `720p` or `480p`.
   String awayQuality;
 
   /// Loop, as on the PC: `off`, `all` (after a show's last episode its first plays) or `one` (the video replays).
@@ -653,12 +653,9 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   // conversion it would have started with away from home, as [_networkChanged] would have switched to.
   String _recoveryQuality(StreamInfo stream) {
     if (_chosenQuality != null || stream.hls || _network == 'home' || awayQuality == 'original') return stream.quality;
-    final away = _automaticQuality ?? _awayStart;
+    final away = _automaticQuality ?? awayQuality;
     return stream.qualities.contains(away) ? away : stream.quality;
   }
-
-  // What a video starts with away from home.
-  String get _awayStart => awayQuality == 'auto' ? '720p' : awayQuality;
 
   // The lower of two qualities.
   static const _qualityOrder = ['original', '1080p', '720p', '480p'];
@@ -669,7 +666,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   String? get _automaticQuality {
     final stepped = _autoQuality;
     if (stepped == null || _network == 'home' || awayQuality == 'original') return stepped;
-    return _lowerOf(stepped, _awayStart);
+    return _lowerOf(stepped, awayQuality);
   }
 
   // Whether a video running out of data now says anything about the link's speed.
@@ -695,7 +692,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _streamNetwork = now;
     // Only leaving home changes what is asked for: away from home a conversion, where at home the file itself.
     if (was != 'home' || stream.hls || awayQuality == 'original' || !_canSwitchOnItsOwn) return;
-    final quality = _automaticQuality ?? _awayStart;
+    final quality = _automaticQuality ?? awayQuality;
     if (!stream.qualities.contains(quality)) return;
     Trail.note('playback', 'left home', {'network': now, 'quality': quality});
     unawaited(watch(stream.id, quality: quality, startAt: _positionOf(_player!)));
@@ -745,7 +742,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     if (at < 0 || at + 1 >= stream.qualities.length || !_canSwitchOnItsOwn) return;
     var lower = stream.qualities[at + 1];
     // Away from home, the file steps straight down to what a video starts with there.
-    if (_network != 'home' && awayQuality != 'original' && stream.qualities.contains(_awayStart)) lower = _lowerOf(lower, _awayStart);
+    if (_network != 'home' && awayQuality != 'original' && stream.qualities.contains(awayQuality)) lower = _lowerOf(lower, awayQuality);
     _steppedAt = now;
     _stalls.clear();
     _autoQuality = lower;

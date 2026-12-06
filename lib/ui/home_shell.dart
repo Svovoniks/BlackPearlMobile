@@ -327,9 +327,3 @@ class AppTabBar extends StatelessWidget {
     );
   }
 }
-
-/// The quality setting's choices, as Settings and the player name them.
-String awayQualityLabel(String id) => switch (id) {
-  'auto' => 'Automatic (720p)',
-  _ => qualityLabel(id),
-};
