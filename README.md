@@ -28,7 +28,7 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   slower, or a seek for a larger gap), the volume row and touch pad set the phone's volume, and − and + (on a row
   under it while it is on) move the
   sound 50 ms earlier or later for headphones that lag. It keeps playing with the screen off (the background service
-  runs while it plays, even with Stay connected in the background off; Disconnect stops it). The PC's Mute, or joining a
+  runs while it plays, even with Stay connected off; Disconnect stops it). The PC's Mute, or joining a
   room, takes it back.
   When the PC plays a video of its own library, **Watch here** moves it to the phone: the PC stops and the phone carries
   on from the same moment.
@@ -67,7 +67,7 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   be read in time, or that switches to the file itself, behind the held picture. The proxy stops reading a range once
   the player hangs up on it. Each video opens in its own shape, sideways for a wide
   one and upright for a tall one (from the size its file gives, turned and stretched as the file says), and keeps it
-  however the phone is held; Settings › Turn the player with the phone makes the player turn with the phone instead.
+  however the phone is held; Settings › Turn with the phone makes the player turn with the phone instead.
   Then a wide video held upright plays at the top of the screen, with its title, the controls and Up next under it,
   as in YouTube's app. Turned sideways, or swiped up (or its full-screen button), it fills the screen; a swipe down
   there takes it back upright. Either way it keeps that shape until the phone is turned to match. Swiped up (on the
@@ -114,12 +114,12 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   control it. While a video plays on the phone and the app shows it, a media session of its own (no notification)
   takes headset and Bluetooth buttons, a watch's or a car's controls and the Assistant: Play/Pause (a headset's one
   button, twice for Next), Next and Previous episode, ±10 s and seeking.
-- **Background connection (Android).** With Settings › Stay connected in the background on (the default), closing the
+- **Background connection (Android).** With Settings › Stay connected on (the default), closing the
   app leaves a foreground service running that keeps the link to the PC. Its notification says how the connection is,
   with a Disconnect button that drops the link until the app is opened again, without changing the setting. While the
   PC plays a video the phone can control, the notification is a media one (`RemoteSession.kt`, a media session of the
   platform's own, with no added library): the lock screen and Android's media controls show the video with a timeline,
-  Play/Pause, back and forward 10 s, Next and Disconnect, and with Settings › Volume buttons set the PC's volume on
+  Play/Pause, back and forward 10 s, Next and Disconnect, and with Settings › Volume keys control the PC on
   (the default) the phone's volume buttons change the PC's volume while it plays, as for a cast. They stay the
   phone's own while the phone plays the PC's sound or a video itself. Headset buttons reach the session only when the
   app has played sound on the phone, which is Android's rule for them. The Flutter engine lives apart from the activity
@@ -195,7 +195,7 @@ crashes show the real class and method names. Without the token, a release build
 features (added integrations, bytecode instrumentation, source and native symbol uploads, telemetry) are turned off.
 
 Installed releases update themselves from those GitHub releases. On start, and on return after six hours, the app asks
-GitHub for the latest release, and Settings › Check for updates asks right away. When it is newer, a banner offers it. The app downloads the APK, checks its size and the
+GitHub for the latest release, and Check beside the version in Settings asks right away. When it is newer, a banner offers it. The app downloads the APK, checks its size and the
 SHA-256 GitHub lists for it, and hands it to Android's installer. Android asks the user once to let the app install
 apps, and again to confirm each update. It installs only an APK signed with the same key. Debug builds don't check.
 

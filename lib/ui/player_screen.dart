@@ -268,7 +268,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   List<DeviceOrientation> _orientations = const [];
 
   // Each video opens in its own shape, sideways for a wide one and upright for a tall one, and keeps it however the
-  // phone turns (either way up, as the phone allows). With Turn the player with the phone (Settings) on, it follows the
+  // phone turns (either way up, as the phone allows). With Turn with the phone (Settings) on, it follows the
   // phone instead. Until a video's size is known, and for a square one, the player keeps the shape it has.
   void _syncShape() {
     final state = _player?.state;

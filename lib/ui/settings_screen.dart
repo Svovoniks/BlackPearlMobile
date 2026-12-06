@@ -150,7 +150,11 @@ class SettingsGroup extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Slab(
     padding: const EdgeInsets.symmetric(vertical: 4),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+    // A clear Material of its own, so a row's ripple shows over the panel rather than under it.
+    child: Material(
+      type: MaterialType.transparency,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+    ),
   );
 }
 

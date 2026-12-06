@@ -1214,6 +1214,21 @@ void main() {
       'quality': quality, 'qualities': ['original', '720p', '480p'],
     };
 
+    test('away from home a video asks for the away quality by name, 720p unless set otherwise; at home the file', () async {
+      final pc = link()..status = const LinkStatus(LinkPhase.connected, path: NetworkPath.away);
+      final playback = PhonePlayback(link: pc, createPlayer: _FakePlayer.new);
+      pc.answer = (type, fields) async => fields['quality'] == 'auto' ? file() : converted(fields['quality'] as String);
+      await playback.watch('film');
+      expect(pc.asked.last.$2, allOf(containsPair('quality', '720p'), containsPair('network', 'away')));
+      playback.awayQuality = '480p';
+      await playback.watch('film');
+      expect(pc.asked.last.$2, containsPair('quality', '480p'));
+      pc.status = const LinkStatus(LinkPhase.connected, path: NetworkPath.home);
+      await playback.watch('film');
+      expect(pc.asked.last.$2, allOf(containsPair('quality', 'auto'), containsPair('network', 'home')));
+      playback.dispose();
+    });
+
     test('a video that started at home moves to the conversion it would have started with away from home', () async {
       final pc = link()..status = const LinkStatus(LinkPhase.connected, path: NetworkPath.home);
       final player = _FakePlayer();
