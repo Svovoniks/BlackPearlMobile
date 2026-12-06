@@ -352,6 +352,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _defaultSubtitle = null;
     final player = _player ??= _newPlayer();
     final address = _address = readAhead ?? await proxy.open(info);
+    // The pieces libmpv reads first are on their way before it asks for them.
+    if (info.hls) proxy.startingAt(address, start);
     _tracks = const Tracks();
     // libmpv drops the subtitle files added to the stream it opened before.
     _subtitleFiles.clear();

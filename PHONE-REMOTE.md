@@ -466,11 +466,19 @@ seconds later, later after each one that didn't open. The PC handles a session's
 came, ignores numbers out of range, and closes all of a session's media links with it. A paired phone only.
 
 Each media link's reads are answered in order, as on the link's own channel, and up to 64 are queued on each. While
-any is open the phone sends new reads only on media links, each to the one with the fewest in flight (at most eight
-each), and the link's own connection carries no video, so its commands, answers and pings never wait behind it. A
-media link that closes has its reads sent again on the others, under new ids, or on the link's own channel when none is
-left. Frames on media links don't count as hearing from the PC (see "Checking the link"): only the link's own channel
-says the link works.
+any is open the phone sends new reads only on media links (at most eight each), and the link's own connection carries no
+video, so its commands, answers and pings never wait behind it. Media links over the same route differ several times in
+speed, so BlackPearl Mobile sends each read to the one that would have it there soonest, going by what each still owes
+and how fast it carried lately, and to the one with the fewest in flight while it knows neither; over media links it
+asks for at most 65536 bytes a read. A media link that closes has its reads sent again on the others, under new ids, or
+on the link's own channel when none is left. Frames on media links don't count as hearing from the PC (see "Checking the
+link"): only the link's own channel says the link works.
+
+One kind of read still goes on the link's own `media-v1` channel while media links are open: the first byte of a
+conversion's piece the phone is about to read (`offset` 0, `count` 1), whose reply tells it how long the piece is. The
+PC holds a read of a piece it hasn't converted yet for up to 5 seconds before it answers `busy`, and answers each
+channel's reads in order: on a media link the video asked for after it would wait as long. The phone reads a
+conversion's pieces ahead of its player, so it asks for pieces the PC may not have yet all the time.
 
 ## Sound on the phone
 

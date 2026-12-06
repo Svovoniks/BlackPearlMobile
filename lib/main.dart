@@ -67,6 +67,7 @@ Future<void> main(List<String> args) async {
     String decode(String value) => value.startsWith('{') ? value : utf8.decode(base64.decode(value));
     final paired = args.where((a) => a.startsWith('--paired-pc=')).map((a) => PairedPc.fromJson(jsonDecode(decode(a.substring(12))))).firstOrNull;
     if (paired != null) await store.save([paired]);
+    debugRelayOnly = args.contains('--relay-only');
     PhoneSound.debugSoundDevice = args.where((a) => a.startsWith('--sound-device=')).map((a) => a.substring(15)).firstOrNull;
     final soundLog = args.where((a) => a.startsWith('--sound-log=')).map((a) => a.substring(12)).firstOrNull;
     if (soundLog != null) {

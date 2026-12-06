@@ -47,7 +47,13 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   and goes on away from it (the Wi-Fi gone, a VPN turned on) moves to that conversion, and one that keeps running out of
   data steps down a quality, unless its quality was picked by hand; the next episodes of the viewing open at it too. Away
   from home the phone reads the video on four more connections beside the link (PHONE-REMOTE.md, "Media links"): over a
-  relay one connection carries little, and the link's commands then never wait behind video. The phone reports where it is
+  relay one connection carries little, and the link's commands then never wait behind video. libmpv asks for a
+  conversion one piece at a time, and through a VPN every question to the PC can take a second to be answered, so the
+  proxy reads the four pieces after the one the player asked for ahead of it, and has the first pieces of a video on
+  their way before the player asks: read only as asked, two of those connections sat idle and a video arrived no
+  faster than it played. Those connections differ several times in speed over the same route, so each read goes to the
+  one that would have it here soonest, in reads of 64 KiB there, and the length of a piece not read yet is asked on the
+  link's own connection, where a PC still converting that piece holds up no video. The phone reports where it is
   every 10 seconds, when it pauses and when it stops, so the PC's Continue watching and watched marks follow.
   **Continue on PC** hands the video back: the PC plays it from where the phone was.
 - **The player.** Play and pause, back and forward 10 s (or double-tap a side), and for an episode Previous and Next,
@@ -226,6 +232,10 @@ build on the Android emulator pairs with it through the link it prints. See `too
 `--paired-pc=<JSON>` starts already paired with a real PC, for trying the Windows build against the desktop app: the
 JSON is a paired PC as the app stores it, `{"pcId":…,"name":…,"server":…,"phoneId":…,"secret":…}`, with a phone id and
 secret the PC knows (its `phoneRemotePhones` setting).
+
+`--relay-only` takes every connection to the PC through the room server's relay, for trying what the app does away from
+home (media links, conversions, shorter reads) on an emulator, which otherwise always finds a direct path to a PC on
+the same computer and counts as at home. It needs a room server that hands out a relay.
 
 Building for Windows needs symlinks for plugins. Without Developer Mode, run `tool/link-windows-plugins.ps1` after
 `flutter pub get`; it makes directory junctions instead. flutter_secure_storage's Windows plugin needs Visual Studio's

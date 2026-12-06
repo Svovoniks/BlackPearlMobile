@@ -26,15 +26,51 @@ class FakePc {
   /// How many reads of a resource starting with [busyPrefix] are answered `busy` before it is ready.
   int busyFirst;
   final String busyPrefix;
-  final List<Map<String, dynamic>> sent = [];
-  late final MediaReader reader = MediaReader(send: _receive, window: 4);
 
-  void _receive(String text) {
-    final message = jsonDecode(text) as Map<String, dynamic>;
+  /// Every message the phone sent, each with the channel it came on as `on`: `link` for the link's own, or a media
+  /// link's number ([addLink]).
+  final List<Map<String, dynamic>> sent = [];
+  late final MediaReader reader = MediaReader(send: (text) => _receive(text, 'link'), window: 4);
+
+  /// Opens media link [number]: the phone's reads may go out on it (PHONE-REMOTE.md, "Media links").
+  void addLink(int number) => reader.addLane(number, (text) => _receive(text, number));
+
+  // Resources the PC is still converting: reads of them wait until [release], as the PC holds them.
+  final Set<String> _held = {};
+  final Map<String, List<void Function()>> _waiting = {};
+
+  /// Reads of [resource] get no answer until [release].
+  void hold(String resource) => _held.add(resource);
+
+  /// Answers the reads of [resource] that waited, in the order they came, and those that follow.
+  void release(String resource) {
+    _held.remove(resource);
+    for (final answer in _waiting.remove(resource) ?? const <void Function()>[]) {
+      answer();
+    }
+  }
+
+  /// The reads the phone sent of [resource], in order.
+  List<Map<String, dynamic>> reads(String resource) => [
+    for (final message in sent)
+      if (message['type'] == 'read' && message['resource'] == resource) message,
+  ];
+
+  void _receive(String text, Object on) {
+    final message = {...jsonDecode(text) as Map<String, dynamic>, 'on': on};
     sent.add(message);
     if (message['type'] != 'read') return;
     final id = message['id'] as int, resource = message['resource'] as String;
     final offset = message['offset'] as int, count = message['count'] as int;
+    void answer() => _answer(id, resource, offset, count);
+    if (_held.contains(resource)) {
+      _waiting.putIfAbsent(resource, () => []).add(answer);
+    } else {
+      answer();
+    }
+  }
+
+  void _answer(int id, String resource, int offset, int count) {
     // Answer on a later turn, as the channel would.
     scheduleMicrotask(() {
       final bytes = resources[resource];

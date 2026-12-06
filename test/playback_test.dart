@@ -879,6 +879,26 @@ void main() {
       expect(playback.stream?.streamId, 'other');
       expect(media.sent, isNotEmpty);
     });
+
+    test("a conversion's first pieces are on their way as soon as the PC has answered, before the player asks", () async {
+      final pc = link();
+      final media = FakePc({for (final index in [0, 1, 20, 21]) 'stream/720p/$index': pattern(5000 + index)});
+      final player = _FakePlayer()..durationMs = 600000;
+      pc.mediaReader = media.reader;
+      final playback = PhonePlayback(link: pc, createPlayer: () => player);
+      addTearDown(playback.dispose);
+      // The PC's resume point is 1:21, in piece 20.
+      pc.answer = (type, fields) async => {...converted('720p'), 'positionMs': 81000};
+      await playback.watch('film');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(player.opened.single.start, const Duration(milliseconds: 81000));
+      // The player here never reads anything: the first two pieces, which libmpv reads wherever it opens, and then the
+      // piece it starts at were asked for it.
+      final asked = read(media);
+      expect(asked, containsAll(['stream/720p/0', 'stream/720p/1', 'stream/720p/20', 'stream/720p/21']));
+      expect(asked.indexOf('stream/720p/20'), greaterThan(asked.lastIndexOf('stream/720p/1')), reason: 'the first two first');
+      expect(asked, isNot(contains('stream/720p/2')));
+    });
   });
 
   test('Continue on PC: the stream the PC ends before it answers asks for nothing again', () async {

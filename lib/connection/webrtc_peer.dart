@@ -7,6 +7,13 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import 'transport.dart';
 
 const String channelLabel = 'remote-v1';
+
+/// Debug builds' `--relay-only`: every connection goes through the relay. An emulator always finds a direct path to a
+/// PC on the same computer, so what the app does away from home (media links, shorter reads) can't be tried on one
+/// otherwise. libdatachannel's relay-only setting alone doesn't do it: it holds back the phone's own direct candidates,
+/// but the PC's are still tried and one of them connects. So the PC's direct candidates are left out as well.
+bool debugRelayOnly = false;
+bool _notTried(String candidate) => debugRelayOnly && parseCandidate(candidate)?.type != 'relay';
 const String mediaLabel = 'media-v1';
 
 /// [PeerLink] over libdatachannel (packages/blackpearl_datachannel), as the desktop app's side is.
@@ -54,7 +61,7 @@ class WebRtcPeerLink extends PeerLink {
   }
 
   static Future<PeerLink> create(List<String> iceServers, bool forceRelay) async {
-    final pc = RtcPeer.create(iceServers: iceServers, relayOnly: forceRelay);
+    final pc = RtcPeer.create(iceServers: iceServers, relayOnly: forceRelay || debugRelayOnly);
     try {
       final channel = pc.createChannel(channelLabel);
       final media = pc.createChannel(mediaLabel);
@@ -97,8 +104,9 @@ class WebRtcPeerLink extends PeerLink {
   Future<void> setAnswer(String sdp) => _pc.setRemoteDescription(sdp, 'answer');
 
   @override
-  Future<void> addRemoteCandidate(String candidate, String? mid) =>
-      _pc.addRemoteCandidate(candidate.startsWith('a=') ? candidate.substring(2) : candidate, mid);
+  Future<void> addRemoteCandidate(String candidate, String? mid) => _notTried(candidate)
+      ? Future.value()
+      : _pc.addRemoteCandidate(candidate.startsWith('a=') ? candidate.substring(2) : candidate, mid);
 
   @override
   void send(String text) {
@@ -171,7 +179,7 @@ class WebRtcMediaLane extends MediaLane {
   }
 
   static Future<MediaLane> create(List<String> iceServers, bool forceRelay) async {
-    final pc = RtcPeer.create(iceServers: iceServers, relayOnly: forceRelay);
+    final pc = RtcPeer.create(iceServers: iceServers, relayOnly: forceRelay || debugRelayOnly);
     try {
       return WebRtcMediaLane._(pc, pc.createChannel(mediaLabel));
     } catch (_) {
@@ -204,8 +212,9 @@ class WebRtcMediaLane extends MediaLane {
   Future<void> setAnswer(String sdp) => _pc.setRemoteDescription(sdp, 'answer');
 
   @override
-  Future<void> addRemoteCandidate(String candidate, String? mid) =>
-      _pc.addRemoteCandidate(candidate.startsWith('a=') ? candidate.substring(2) : candidate, mid);
+  Future<void> addRemoteCandidate(String candidate, String? mid) => _notTried(candidate)
+      ? Future.value()
+      : _pc.addRemoteCandidate(candidate.startsWith('a=') ? candidate.substring(2) : candidate, mid);
 
   @override
   void sendMedia(String text) {
