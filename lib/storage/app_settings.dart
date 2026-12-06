@@ -38,10 +38,10 @@ class AppSettings extends ChangeNotifier {
   AppSettings(this._store);
   final SettingsStore _store;
 
-  static const qualities = ['auto', 'original', '1080p', '720p', '480p'];
+  static const qualities = ['original', '1080p', '720p', '480p'];
 
   bool _backgroundLink = true;
-  String _awayQuality = 'auto';
+  String _awayQuality = '720p';
   bool _askedNotifications = false;
   String _loopMode = 'off';
   bool _shuffle = false;
@@ -90,7 +90,8 @@ class AppSettings extends ChangeNotifier {
   /// Keeps the link to the PC up while the app is closed, with a notification that says so. On by default.
   bool get backgroundLink => _backgroundLink;
 
-  /// `auto` streams a 720p conversion away from home and the file itself at home.
+  /// The quality to stream at away from home: the file itself (`original`) or a conversion. At home the phone always
+  /// plays the file itself. The `auto` an earlier version saved, a 720p conversion, reads as `720p`.
   String get awayQuality => _awayQuality;
 
   /// Whether the app has asked for permission to show its notification.
@@ -100,7 +101,7 @@ class AppSettings extends ChangeNotifier {
     try {
       _backgroundLink = await _store.readBool('backgroundLink') ?? true;
       final quality = await _store.readString('awayQuality');
-      _awayQuality = qualities.contains(quality) ? quality! : 'auto';
+      _awayQuality = qualities.contains(quality) ? quality! : '720p';
       _askedNotifications = await _store.readBool('askedNotifications') ?? false;
       final loop = await _store.readString('loopMode');
       _loopMode = loopModes.contains(loop) ? loop! : 'off';

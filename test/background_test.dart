@@ -234,4 +234,14 @@ void main() {
     expect(again.backgroundLink, isFalse);
     expect(again.awayQuality, '480p');
   });
+
+  test('the Automatic quality an earlier version saved reads as 720p, its same conversion', () async {
+    final store = MemorySettingsStore();
+    await store.writeString('awayQuality', 'auto');
+    final settings = AppSettings(store);
+    await settings.load();
+    expect(settings.awayQuality, '720p');
+    expect(AppSettings.qualities, isNot(contains('auto')));
+    expect(AppSettings(MemorySettingsStore()).awayQuality, '720p');
+  });
 }
