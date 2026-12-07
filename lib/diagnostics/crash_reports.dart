@@ -212,8 +212,9 @@ abstract final class CrashReports {
 /// (`deadline_exceeded`). It carries how it was opened, never what.
 ///
 /// Its steps are timed one after the other ([stage]), each until the next begins or the opening ends: `ask` (until the
-/// PC answers), `open` (until libmpv has the address), `load` (until libmpv has read what the file holds) and `show`
-/// (until it says where it is, with its first picture).
+/// PC answers), `open` and, when the video output is made at the picture's size first, `size` (until libmpv has the
+/// address), `load` (until libmpv has read what the file holds) and `show` (until it says where it is, with its first
+/// picture).
 class PlaybackOpenTrace {
   PlaybackOpenTrace._(this._span) {
     if (_span != null) {

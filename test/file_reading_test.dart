@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -47,19 +46,15 @@ const _ebmlHeader = 0x1A45DFA3, _segment = 0x18538067, _seekHead = 0x114D9B74, _
 const _info = 0x1549A966, _tracks = 0x1654AE6B, _entry = 0xAE, _type = 0x83, _video = 0xE0, _cues = 0x1C53BB6B, _tags = 0x1254C367, _cluster = 0x1F43B675;
 
 /// The start of a Matroska file whose list says where [places] are (an element's id to its place in the segment), with
-/// one video track of [width] by [height] pixels, shown as [shown] when that is given.
-Uint8List matroska({Map<int, int> places = const {}, int width = 1920, int height = 1080, (int, int)? shown, bool video = true}) {
+/// a sound track and a video track.
+Uint8List matroska({Map<int, int> places = const {}}) {
   final seeks = [
     for (final MapEntry(:key, :value) in places.entries) ...element(_seek, [...element(_seekId, _u32(key), sizeBytes: 1), ...number(_seekPosition, value)]),
   ];
-  final picture = element(_video, [
-    ...number(0xB0, width),
-    ...number(0xBA, height),
-    if (shown != null) ...[...number(0x54B0, shown.$1), ...number(0x54BA, shown.$2)],
-  ]);
+  final picture = element(_video, [...number(0xB0, 1920), ...number(0xBA, 1080)]);
   final tracks = element(_tracks, [
     ...element(_entry, [...number(_type, 2, bytes: 1), ...element(0xE1, List.filled(8, 0))]),
-    if (video) ...element(_entry, [...number(_type, 1, bytes: 1), ...picture]),
+    ...element(_entry, [...number(_type, 1, bytes: 1), ...picture]),
   ]);
   final body = [...element(_seekHead, seeks), ...element(0xEC, List.filled(20, 0)), ...element(_info, List.filled(30, 0)), ...tracks, ...element(_cluster, List.filled(64, 7))];
   return Uint8List.fromList([
@@ -77,7 +72,7 @@ void main() {
   group('where a file keeps its index', () {
     test('an MP4 written in one pass keeps it after the video', () {
       final head = Uint8List.fromList([...box('ftyp', List.filled(16, 0)), ...box('free', List.filled(8, 0)), ..._u32(5000000), ...'mdat'.codeUnits, ...List.filled(200, 9)]);
-      expect(indexPlace(head, 5100000), (offset: 24 + 16 + 5000000, length: 5100000 - (24 + 16 + 5000000), mp4: true));
+      expect(indexPlace(head, 5100000), (offset: 24 + 16 + 5000000, length: 5100000 - (24 + 16 + 5000000)));
       // As much as is read ahead at most.
       expect(indexPlace(head, 5040040 + 3 * indexReadAhead)!.length, indexReadAhead);
       // Video that runs to the end of what was sent has nothing after it.
@@ -96,7 +91,7 @@ void main() {
 
     test('a Matroska file lists where its index and tags are', () {
       final head = matroska(places: {_info: 60, _tracks: 100, _cues: 900000, _tags: 950000});
-      expect(indexPlace(head, 1000000), (offset: segmentStart + 900000, length: 1000000 - segmentStart - 900000, mp4: false));
+      expect(indexPlace(head, 1000000), (offset: segmentStart + 900000, length: 1000000 - segmentStart - 900000));
     });
 
     test('a Matroska file with its index before the video has nothing to read ahead', () {
@@ -111,40 +106,6 @@ void main() {
       for (var length = 1; length < 60; length += 7) {
         expect(indexPlace(Uint8List.sublistView(head, 0, length), 1000000), isNull, reason: '$length bytes');
       }
-    });
-  });
-
-  group('the size of the picture', () {
-    test("a Matroska file's video track says it", () {
-      expect(matroskaPictureSize(matroska(width: 1888, height: 1080)), (1888, 1080));
-      // Shown as its pixels are: the same shape.
-      expect(matroskaPictureSize(matroska(width: 1920, height: 1080, shown: (16, 9))), (1920, 1080));
-    });
-
-    test("a picture that isn't simply its pixels, or no picture at all, has no size to go by", () {
-      expect(matroskaPictureSize(matroska(width: 720, height: 480, shown: (853, 480))), isNull);
-      expect(matroskaPictureSize(matroska(video: false)), isNull);
-      expect(matroskaPictureSize(pattern(4096)), isNull);
-      final head = matroska();
-      // The start of the file, not reaching the end of the tracks.
-      expect(matroskaPictureSize(Uint8List.sublistView(head, 0, head.length - 90)), isNull);
-    });
-
-    test("an MP4's first track says it, where its index starts", () {
-      expect(mp4PictureSize(Uint8List.fromList(moov([tkhd(1888, 1080)]))), (1888, 1080));
-      expect(mp4PictureSize(Uint8List.fromList(moov([tkhd(1280, 720, version: 1)]))), (1280, 720));
-      // Other boxes before the index, as in a file made for streaming.
-      final file = Uint8List.fromList([...box('ftyp', List.filled(16, 0)), ...box('free', List.filled(8, 0)), ...moov([tkhd(640, 360)])]);
-      expect(mp4PictureSize(file), (640, 360));
-      expect(mp4PictureSize(file, 24), (640, 360));
-    });
-
-    test('an MP4 shown turned, with its sound first, or cut short has none to go by', () {
-      expect(mp4PictureSize(Uint8List.fromList(moov([tkhd(1920, 1080, turned: true)]))), isNull);
-      expect(mp4PictureSize(Uint8List.fromList(moov([tkhd(0, 0), tkhd(1920, 1080)]))), isNull);
-      final index = Uint8List.fromList(moov([tkhd(1920, 1080)]));
-      expect(mp4PictureSize(Uint8List.sublistView(index, 0, 150)), isNull);
-      expect(mp4PictureSize(pattern(400)), isNull);
     });
   });
 
@@ -209,14 +170,13 @@ void main() {
       }
     });
 
-    test("an MP4's index is read as soon as its start says where it is, and says how large the picture is", () async {
+    test("an MP4's index is read as soon as its start says where it is", () async {
       final index = moov([tkhd(1888, 1080)]);
       final video = Uint8List.fromList([...box('ftyp', List.filled(16, 0)), ...box('mdat', List.filled(60000, 9)), ...index, ...box('free', List.filled(3000, 0))]);
       final pc = FakePc({'file/v': video});
       final proxy = MediaProxy(reader: () => pc.reader, chunk: 4000, blockSize: 1000, headBytes: 2000);
       addTearDown(proxy.dispose);
       final uri = await proxy.open(file(video.length, '.mp4'));
-      expect(await proxy.pictureSize(uri), (1888, 1080));
       await pumpEventQueue();
       final at = 24 + 60008;
       final offsets = pc.reads('file/v').map((read) => read['offset'] as int).toList();
@@ -228,31 +188,47 @@ void main() {
       expect(pc.reads('file/v').length, before);
     });
 
-    test("a Matroska file's start says how large its picture is, and where its index is", () async {
-      final head = matroska(places: {_cues: 70000}, width: 1280, height: 720);
+    test("a Matroska file's index is read as soon as its start says where it is", () async {
+      final head = matroska(places: {_cues: 70000});
       final video = Uint8List.fromList([...head, ...pattern(80000 - head.length)]);
       final pc = FakePc({'file/v': video});
       final proxy = MediaProxy(reader: () => pc.reader, chunk: 4000, blockSize: 1000, headBytes: 2000);
       addTearDown(proxy.dispose);
-      final uri = await proxy.open(file(video.length));
-      expect(await proxy.pictureSize(uri), (1280, 720));
+      await proxy.open(file(video.length));
       await pumpEventQueue();
       expect(pc.reads('file/v').map((read) => read['offset']), contains((segmentStart + 70000) ~/ 1000 * 1000));
     });
 
-    test("a file that doesn't say how large its picture is, or can't be read, isn't waited for", () async {
-      final pc = FakePc({'file/v': pattern(50000)});
-      final proxy = MediaProxy(reader: () => pc.reader, chunk: 4000, blockSize: 1000, headBytes: 2000);
-      addTearDown(proxy.dispose);
-      expect(await proxy.pictureSize(await proxy.open(file(50000))).timeout(const Duration(seconds: 1)), isNull);
-      final gone = FakePc({});
-      final other = MediaProxy(reader: () => gone.reader, chunk: 4000, blockSize: 1000, headBytes: 2000);
-      addTearDown(other.dispose);
-      expect(await other.pictureSize(await other.open(file(50000))).timeout(const Duration(seconds: 1)), isNull);
-      // Nothing read ahead: nothing to go by, at once.
-      final none = MediaProxy(reader: () => pc.reader, headBytes: 0);
-      addTearDown(none.dispose);
-      expect(await none.pictureSize(await none.open(file(50000))).timeout(const Duration(seconds: 1)), isNull);
+    // What a player gets of a request it lets run to its end, with the request line and headers left out, and however
+    // the connection ends.
+    Future<Uint8List> raw(Uri uri, String range) async {
+      final socket = await Socket.connect(InternetAddress.loopbackIPv4, uri.port);
+      socket.write('GET ${uri.path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: $range\r\n\r\n');
+      final all = BytesBuilder();
+      await socket.listen(all.add).asFuture<void>().catchError((Object _) {});
+      socket.destroy();
+      final bytes = all.takeBytes();
+      for (var at = 0; at + 3 < bytes.length; at++) {
+        if (bytes[at] == 13 && bytes[at + 1] == 10 && bytes[at + 2] == 13 && bytes[at + 3] == 10) return Uint8List.sublistView(bytes, at + 4);
+      }
+      return Uint8List(0);
+    }
+
+    test('a file shorter than the PC said ends where it does, and is not asked for again and again', () async {
+      // Ending within a block, and between two.
+      for (final real in [30500, 30000]) {
+        final video = pattern(real);
+        final pc = FakePc({'file/v': video});
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 4000, blockSize: 1000, headBytes: 0);
+        addTearDown(proxy.dispose);
+        final uri = await proxy.open(file(40000));
+        expect(await raw(uri, 'bytes=20000-').timeout(const Duration(seconds: 5)), video.sublist(20000), reason: 'a file of $real bytes');
+        final reads = pc.reads('file/v').length;
+        expect(reads, lessThan(20), reason: 'a file of $real bytes');
+        // Asked again, it ends at once.
+        expect(await raw(uri, 'bytes=$real-').timeout(const Duration(seconds: 5)), isEmpty);
+        expect(pc.reads('file/v').length, lessThanOrEqualTo(reads + 2));
+      }
     });
 
     test('a request starts with little in flight, and gets more as the player takes what it asked for', () async {
@@ -266,9 +242,23 @@ void main() {
       expect(asked(pc), 2000, reason: 'two blocks until the PC has answered');
       pc.release('file/v');
       expect(await body, video.sublist(100000));
-      // In whole reads once it is under way, as few as hold what is in flight.
-      final counts = pc.reads('file/v').map((read) => read['count'] as int).toList();
-      expect(counts.where((count) => count == 4000).length, greaterThan(counts.length * 0.8), reason: '$counts');
+    });
+
+    test('once the player shows the video, a request is a seek and starts with everything in flight', () async {
+      final video = pattern(400000);
+      final pc = FakePc({'file/v': video});
+      final proxy = MediaProxy(reader: () => pc.reader, chunk: 4000, ahead: 4, blockSize: 1000, headBytes: 1000);
+      addTearDown(proxy.dispose);
+      final uri = await proxy.open(file(400000));
+      await pumpEventQueue();
+      proxy.playing(uri);
+      pc.hold('file/v');
+      final before = asked(pc);
+      final body = get(uri, 'bytes=100000-');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(asked(pc) - before, 16000, reason: 'four reads, all there may be in flight');
+      pc.release('file/v');
+      expect(await body, video.sublist(100000));
     });
 
     test('what a player that leaves had on its way is let go a moment later, unless it comes back for it', () async {
@@ -298,45 +288,61 @@ void main() {
       expect(pc.reads('file/v').length, reads, reason: 'nothing is asked for twice');
       pc.release('file/v');
       expect(await body, video.sublist(50000, 52000));
-      // It doesn't: the PC is told to stop.
-      final (other, _, _) = await left();
+      // It doesn't: the PC is told to stop, and whoever asks for that place later reads it anew.
+      final (other, _, again) = await left();
       await Future<void>.delayed(const Duration(milliseconds: 250));
       expect(canceled(other), greaterThan(0));
+      other.release('file/v');
+      expect(await get(again, 'bytes=50000-51999').timeout(const Duration(seconds: 5)), video.sublist(50000, 52000));
     });
 
-    test('until the player has gone to where the video starts, a quarter as much is in flight behind it', () async {
+    test('while a file opens, a request gets more in flight as the player takes it; a resumed video a quarter as much until the player has gone there', () async {
       final video = pattern(400000);
-      Future<int> inFlight({required bool fromStart, bool playing = false}) async {
-        final pc = FakePc({'file/v': video});
-        final proxy = MediaProxy(reader: () => pc.reader, chunk: 4000, ahead: 6, blockSize: 1000, headBytes: 1000);
+      // What the proxy has asked the PC for and not been given, round after round: the PC answers all it was asked,
+      // the player takes all there is, and the proxy asks for what it keeps in flight ahead of the player.
+      Future<List<int>> rounds({required bool fromStart, bool playing = false}) async {
+        final pc = FakePc({'file/v': video})..hold('file/v');
+        final proxy = MediaProxy(reader: () => pc.reader, chunk: 4000, ahead: 4, blockSize: 1000, headBytes: 1000);
         addTearDown(proxy.dispose);
         final uri = await proxy.open(file(400000), fromStart: fromStart);
         if (playing) proxy.playing(uri);
-        // The player reads the file's start for a while; then the PC stops answering, and what the proxy still asks
-        // for is what it keeps in flight ahead of the player.
         final socket = await Socket.connect(InternetAddress.loopbackIPv4, uri.port);
         socket.write('GET ${uri.path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\n\r\n');
-        var taken = 0;
-        final enough = Completer<void>();
-        final reading = socket.listen((data) {
-          taken += data.length;
-          if (taken >= 60000 && !enough.isCompleted) enough.complete();
-        });
-        await enough.future;
-        pc.hold('file/v');
-        final before = asked(pc);
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-        final ahead = asked(pc) - before;
+        final reading = socket.listen((_) {});
+        // Until nothing more is asked for a while.
+        Future<int> settled() async {
+          var last = -1, same = 0;
+          while (same < 3) {
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            final now = asked(pc);
+            same = now == last ? same + 1 : 0;
+            last = now;
+          }
+          return last;
+        }
+
+        final inFlight = <int>[];
+        var before = 0;
+        for (var round = 0; round < 7; round++) {
+          final now = await settled();
+          inFlight.add(now - before);
+          before = now;
+          pc
+            ..release('file/v')
+            ..hold('file/v');
+        }
         await reading.cancel();
         socket.destroy();
-        return ahead;
+        return inFlight;
       }
 
-      final resuming = await inFlight(fromStart: false), starting = await inFlight(fromStart: true);
-      expect(resuming, inInclusiveRange(4000, 8000), reason: '$resuming bytes ahead of the player before it jumps');
-      expect(starting, greaterThanOrEqualTo(12000), reason: '$starting bytes ahead of a player that plays on');
+      final resuming = await rounds(fromStart: false), starting = await rounds(fromStart: true);
+      expect(resuming.first, lessThanOrEqualTo(2000), reason: 'two blocks at most at first: $resuming');
+      expect(resuming.last, 4000, reason: 'a quarter of four reads before the player jumps: $resuming');
+      expect(starting.first, lessThanOrEqualTo(2000), reason: 'two blocks at most at first: $starting');
+      expect(starting.last, 16000, reason: 'four reads for a player that plays on: $starting');
       // A video left in its first seconds starts within the file's start: once it shows, it reads on as any other.
-      expect(await inFlight(fromStart: false, playing: true), greaterThanOrEqualTo(12000));
+      expect((await rounds(fromStart: false, playing: true)).last, 16000);
     });
   });
 }

@@ -46,9 +46,10 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   `file_index.dart`): the player and its video output are made before a video is asked for; the proxy reads the file's
   start as soon as the PC has answered, and the file's index as soon as that start says where it is (the end of many
   MKV and MP4 files); it keeps the blocks it read, so the player's jumps between the start, the index and the video
-  cost no round trip; the video output is made at the picture's size before the file opens, from the PC's answer or
-  the file's header, so libmpv decodes the first picture once rather than twice; and a video left part-way starts at
-  the keyframe before that place, a few seconds earlier at most. At home the phone gets the file itself; away from home it asks for a 720p conversion by default
+  cost no round trip; a player that shows nothing yet has its video output made at the picture's size before the file
+  opens, when the PC says the size (BlackPearl 0.3.190 and later), so libmpv decodes the first picture once rather
+  than twice; and a video left part-way starts at the keyframe before that place, a few seconds earlier at most. At
+  home the phone gets the file itself; away from home it asks for a 720p conversion by default
   (Settings › Quality away from home; the player's tune button changes it for one video). A video that started at home
   and goes on away from it (the Wi-Fi gone, a VPN turned on) moves to that conversion, and one that keeps running out of
   data steps down a quality, unless its quality was picked by hand; the next episodes of the viewing open at it too. Away
@@ -245,7 +246,8 @@ secret the PC knows (its `phoneRemotePhones` setting).
 `--open-log=<file>` writes the steps of each video's opening with the milliseconds since it was asked for, and the
 proxy's side of it: each request of the player for a file, when its first bytes went out, and each read of the PC's.
 With `--mpv-log`, libmpv's own log goes between them. `--vo=null` gives libmpv no video output, for an emulator whose
-GPU it can't draw with: the video then opens and plays without a picture, which is enough to time it.
+GPU it can't draw with: the video then opens and plays without a picture, which is enough to time it. Without it, a
+video whose output is made before the file opens may not play at all there.
 
 `--relay-only` takes every connection to the PC through the room server's relay, for trying what the app does away from
 home (media links, conversions, shorter reads) on an emulator, which otherwise always finds a direct path to a PC on

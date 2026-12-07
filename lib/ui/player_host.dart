@@ -7,7 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
-// The Android video output's surface and lock, to size it before a file opens ([sizePictureFor]).
+// The Android video output's surface and lock, to size it before a file opens ([sizePictureFor]). Written against
+// media_kit_video 2.0.1: on an upgrade, check `wid`, `rect`, `lock` and its channel's `VideoOutputManager.SetSurfaceSize`.
 // ignore: implementation_imports
 import 'package:media_kit_video/src/video_controller/android_video_controller/real.dart' show AndroidVideoController;
 

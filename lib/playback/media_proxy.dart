@@ -734,9 +734,11 @@ class MediaProxy {
   // - What was read stays, so going back costs nothing.
   // - The start of the file is read as soon as the PC has said what to play ([open]), while the player is still being
   //   set up; and as soon as that start says where the index is ([indexPlace]), so is the index.
-  // - A request starts with [startAhead] blocks in flight and gets one more for each block the player takes, up to
-  //   what [_ahead] reads of [_chunk] hold: a request the player leaves after its first bytes leaves little behind on
-  //   the link for the next one to wait behind.
+  // - Until the player shows the video ([playing]), a request starts with [startAhead] blocks in flight and gets one
+  //   more for each block the player takes, up to what [_ahead] reads of [_chunk] hold: a request the player leaves
+  //   after its first bytes leaves little behind on the link for the next one to wait behind. Once the video shows,
+  //   a request is a seek, and starts with all of that in flight, as every request did before: over a slow route
+  //   each step of the smaller start would be a round trip more.
 
   int get _block => min(blockSize, min(chunk, linkChunk));
   int get _chunkBlocks => max(1, _chunk ~/ _block);
@@ -754,14 +756,16 @@ class MediaProxy {
     unawaited(() async {
       var ok = false;
       try {
-        final reply = await _read(store.resource, offset, min(count * size, store.length - offset), () => !read.dropped && !store.closed, read.live, () => read.lost = true);
+        final asked = min(count * size, store.length - offset);
+        final reply = await _read(store.resource, offset, asked, () => !read.dropped && !store.closed, read.live, () => read.lost = true);
         final bytes = reply.bytes;
         for (var at = 0; at < bytes.length; at += size) {
-          final end = min(bytes.length, at + size);
-          // A short block that isn't the file's last one: the reply was cut short, and the rest is read again.
-          if (end - at < size && offset + end < store.length) break;
-          _keepBlock(store, first + at ~/ size, Uint8List.sublistView(bytes, at, end));
+          _keepBlock(store, first + at ~/ size, Uint8List.sublistView(bytes, at, min(bytes.length, at + size)));
         }
+        // A reply shorter than was asked for is where the file ends (PHONE-REMOTE.md), sooner than the PC said. The
+        // block there is kept short, or empty when the file ends between two blocks: a request that gets to it ends,
+        // rather than asking for the rest again and again.
+        if (bytes.length < asked && bytes.length % size == 0) _keepBlock(store, first + bytes.length ~/ size, Uint8List(0));
         ok = true;
       } catch (_) {
         // The link closed, the PC no longer has the file, or nobody waits for it any more.
@@ -769,8 +773,6 @@ class MediaProxy {
         for (var index = first; index < first + count; index++) {
           if (identical(store.reading[index], read)) store.reading.remove(index);
         }
-        // The start or the index couldn't be read: nothing says how large the picture is.
-        if (!ok && kept && !store.picture.isCompleted) store.picture.complete(null);
         read.done.complete(ok);
       }
     }());
@@ -790,7 +792,6 @@ class MediaProxy {
       _fileBytes -= from.blocks.remove(from.blocks.keys.first)!.length;
     }
     if (index == 0 && !store.sniffed) _readIndex(store, bytes);
-    if (store.pictureAt != null) _readPicture(store);
   }
 
   // Reads blocks [first] to [last] ahead of anyone asking, in reads of up to a [_chunk]. [rampUp]: the first ones
@@ -823,17 +824,10 @@ class MediaProxy {
     }
   }
 
-  // The start of a file is here: where its index is, when that isn't at the start, is read next; and the start, or
-  // the index of an MP4, says how large the picture is.
+  // The start of a file is here: where its index is, when that isn't at the start, is read next.
   void _readIndex(_FileStore store, Uint8List head) {
     store.sniffed = true;
     final place = headBytes <= 0 || reader() == null ? null : indexPlace(head, store.length);
-    final size = matroskaPictureSize(head) ?? mp4PictureSize(head);
-    if (size == null && place != null && place.mp4) {
-      store.pictureAt = place.offset;
-    } else if (!store.picture.isCompleted) {
-      store.picture.complete(size);
-    }
     if (place != null) {
       store.indexAt = place.offset;
       debugLog?.call('proxy index at ${place.offset}, ${place.length} bytes read ahead');
@@ -842,40 +836,18 @@ class MediaProxy {
     if (store.head > 0 && reader() != null) _readAhead(store, 0, (min(store.head, store.length) - 1) ~/ store.block, kept: true);
   }
 
-  // The start of an MP4's index is here: its first track's header says how large the picture is.
-  void _readPicture(_FileStore store) {
-    final at = store.pictureAt;
-    if (at == null || store.picture.isCompleted) return;
-    final index = at ~/ store.block, from = at - index * store.block;
-    final first = store.blocks[index], second = store.blocks[index + 1];
-    if (first == null) return;
-    // The header is in the index's first few kilobytes: with those split over two blocks, the second one as well.
-    if (second == null && first.length - from < 8192 && index + 1 < store.count) return;
-    final bytes = BytesBuilder()..add(Uint8List.sublistView(first, from < first.length ? from : first.length));
-    if (second != null) bytes.add(second);
-    store.pictureAt = null;
-    store.picture.complete(mp4PictureSize(bytes.takeBytes()));
-  }
-
-  /// The player shows the video at [address]: it has gone where the video starts, and reads on from there.
+  /// The player shows the video at [address]: it has gone where the video starts, and reads on from there. A request
+  /// from here on is a seek.
   void playing(Uri address) {
     final parts = address.pathSegments;
-    if (parts.length >= 2) _files[parts[1]]?.jumps = false;
-  }
-
-  /// The size of the picture of the file the player opens at [address], as the file's own header says, once enough of
-  /// the file is here to say; null when it doesn't say (see [matroskaPictureSize], [mp4PictureSize]), when the proxy
-  /// reads nothing ahead of the player, or after [within].
-  Future<(int, int)?> pictureSize(Uri address, {Duration within = const Duration(milliseconds: 1500)}) {
-    final parts = address.pathSegments;
     final store = parts.length >= 2 ? _files[parts[1]] : null;
-    if (store == null) return Future.value();
-    return store.picture.future.timeout(within, onTimeout: () => null);
+    if (store == null) return;
+    store.jumps = false;
+    store.opening = false;
   }
 
   void _closeFile(_FileStore store) {
     store.closed = true;
-    if (!store.picture.isCompleted) store.picture.complete(null);
     for (final bytes in store.blocks.values) {
       _fileBytes -= bytes.length;
     }
@@ -942,6 +914,11 @@ class MediaProxy {
     } catch (_) {
       return;
     }
+    // Closed meanwhile: nothing of it is kept for an address the proxy no longer serves.
+    if (_streams[token] != stream) {
+      socket.destroy();
+      return;
+    }
     var open = true;
     final left = Completer<bool>();
     void hungUp() {
@@ -955,7 +932,7 @@ class MediaProxy {
     if (store.jumps && start >= store.head && (store.indexAt == null || start < store.indexAt!)) store.jumps = false;
     // The reads this request asked for, which go with it unless another request waits for them too.
     final mine = <_BlockRead>{};
-    var ahead = startAhead, position = start, written = 0, missed = 0;
+    var ahead = store.opening ? startAhead : _mostAhead, position = start, written = 0, missed = 0;
     try {
       while (position <= last && open && !store.closed) {
         final index = position ~/ size;
@@ -1017,6 +994,11 @@ class MediaProxy {
           for (final read in behind) {
             if (read.done.isCompleted || read.waiting > 0) continue;
             read.dropped = true;
+            // Whoever asks for its blocks from here on reads them anew, rather than waiting for a read that ends
+            // without them.
+            for (var index = read.first; index < read.first + read.count; index++) {
+              if (identical(store.reading[index], read)) store.reading.remove(index);
+            }
             for (final live in read.live.toList()) {
               live.cancel();
             }
@@ -1057,10 +1039,8 @@ class _FileStore {
   bool jumps = false;
   int? indexAt;
 
-  // How large the file's picture is, once its header has said (null: it doesn't); and where an MP4's index starts,
-  // while that is what will say.
-  final Completer<(int, int)?> picture = Completer();
-  int? pictureAt;
+  // The player hasn't shown the video yet ([MediaProxy.playing]): it is still finding its way around the file.
+  bool opening = true;
 
   Uint8List? take(int index) {
     final bytes = blocks.remove(index);

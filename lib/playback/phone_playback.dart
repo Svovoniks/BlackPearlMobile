@@ -85,7 +85,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   /// from the PC into libmpv.
   ///
   /// [preparePicture] and [sizePicture]: the player's video output, which the screens own (player_host.dart): made
-  /// for a player as soon as there is one, and given the picture's size before a file opens.
+  /// for a player as soon as there is one, and given the picture's size before a file opens. [beforeOpen]: for tests,
+  /// in place of what is set on libmpv before a file opens.
   PhonePlayback({
     required this.link,
     MediaProxy? proxy,
@@ -96,10 +97,11 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     this.audio,
     this.preparePicture,
     this.sizePicture,
+    @visibleForTesting Future<void> Function(Player player, {required bool exact})? beforeOpen,
   }) : _createPlayer = createPlayer ?? _defaultPlayer,
       _loadSubtitleWith = loadSubtitle,
       // Tests' players are no libmpv to set options on.
-      _beforeOpen = createPlayer == null ? _setBeforeOpen : _nothingBeforeOpen,
+      _beforeOpen = beforeOpen ?? (createPlayer == null ? _setBeforeOpen : _nothingBeforeOpen),
       _shuffleOrder = shuffleOrder ?? ShuffleOrder() {
     // While the phone waits for an answer, new reads hold back for up to 4 seconds; the player plays from its cache.
     this.proxy = proxy ?? MediaProxy(reader: () => link.media, onLost: _streamLost, beforeRead: () => link.answered(const Duration(seconds: 4)));
@@ -379,16 +381,30 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     final address = _address = readAhead ?? await proxy.open(info, fromStart: start <= 0);
     // The pieces libmpv reads first are on their way before it asks for them.
     if (info.hls) proxy.startingAt(address, start);
-    // The video output is there at the picture's size before libmpv opens the file, when the PC or the file's header
-    // says the size: media_kit otherwise makes it once libmpv has shown a first picture, and has libmpv go back and
-    // decode that picture again.
-    final sizePicture = this.sizePicture;
-    if (sizePicture != null) {
-      final size = info.pictureWidth > 0 && info.pictureHeight > 0 ? (info.pictureWidth, info.pictureHeight) : await proxy.pictureSize(address);
-      if (size != null && identical(player, _player)) {
-        _lastPicture = size;
+    // A player that shows nothing yet has its video output at the picture's size before libmpv opens the file, when
+    // the PC says the size: media_kit otherwise makes the output once libmpv has shown a first picture, and has libmpv
+    // go back and decode that picture again. Not under a video on screen (the last episode's picture, the old stream
+    // of a quality change): making the output takes the picture away and seeks what plays, and media_kit sizes it
+    // for those once the new stream shows, behind the held picture, as before.
+    if (!hadPlayer) {
+      // What [prepare] started for a player made ahead ends first: an output handed to libmpv while the file opens
+      // has media_kit seek to where the player says it is, which is 0:00 until the file has opened.
+      var sizing = (_pictureSizing ?? Future<void>.value()).catchError((Object _) {});
+      _pictureSizing = null;
+      final sizePicture = this.sizePicture;
+      if (sizePicture != null && info.pictureWidth > 0 && info.pictureHeight > 0) {
+        final (width, height) = _lastPicture = (info.pictureWidth, info.pictureHeight);
         trace.stage('size');
-        await sizePicture(player, size.$1, size.$2).timeout(const Duration(seconds: 2)).catchError((Object _) {});
+        sizing = sizing.then((_) => sizePicture(player, width, height));
+      }
+      await sizing.timeout(const Duration(seconds: 3)).catchError((Object _) {});
+      // Stopped, or replaced by another video, while the output was made: this file isn't opened, and whatever
+      // replaced it goes on from a player that shows nothing.
+      if (attempt != _opening || !identical(player, _player)) {
+        if (identical(_stream, info)) _stream = null;
+        if (_address == address) _address = null;
+        proxy.close(address);
+        return false;
       }
     }
     _tracks = const Tracks();
@@ -466,16 +482,23 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     if (_player != null || _spare != null || _inBackground || _disposed) return;
     final player = _spare = _createPlayer();
     preparePicture?.call(player);
-    // Its video output is made at the size of the last picture shown (1080p at first): the next video is often the
-    // same size, and then finds it ready.
-    unawaited(sizePicture?.call(player, _lastPicture.$1, _lastPicture.$2).catchError((Object _) {}));
+    // Its video output is made at the size of the last picture shown (1080p at first, and for a larger one, whose
+    // output is too much to keep for a player that waits): the next video is often the same size, and then finds it
+    // ready.
+    final (width, height) = _lastPicture.$1 * _lastPicture.$2 <= 1920 * 1088 ? _lastPicture : (1920, 1080);
+    _pictureSizing = sizePicture?.call(player, width, height);
   }
 
   (int, int) _lastPicture = (1920, 1080);
 
+  // The sizing of the waiting player's video output that [prepare] started, until a video's opening has waited for it.
+  Future<void>? _pictureSizing;
+
   void _dropSpare() {
     final spare = _spare;
     _spare = null;
+    _pictureSizing?.ignore();
+    _pictureSizing = null;
     if (spare != null) unawaited(_release((spare, null)));
   }
 
