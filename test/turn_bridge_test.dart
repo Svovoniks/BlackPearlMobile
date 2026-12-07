@@ -1,0 +1,188 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:blackpearl_mobile/connection/turn_bridge.dart';
+import 'package:blackpearl_mobile/protocol/ice_servers.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const user = 'us%3Aer', pass = 'p%40ss';
+
+/// The room server's list, as `toIceServerUrls` hands it on.
+final served = toIceServerUrls([
+  'stun:stun.example.net:3478',
+  'stun:stun.example.net:443',
+  'turn://$user:$pass@turn.example.net:3478?transport=udp',
+  'turn://$user:$pass@turn.example.net:3478?transport=tcp',
+  'turns://$user:$pass@turn.example.net:5349?transport=tcp',
+  'turn://$user:$pass@turn.example.net:443?transport=udp',
+  'turn://$user:$pass@turn.example.net:80?transport=tcp',
+  'turns://$user:$pass@turn.example.net:443?transport=tcp',
+]);
+
+Uint8List stun(int type, int id, [int attributes = 0]) {
+  final message = Uint8List(20 + attributes);
+  final view = ByteData.sublistView(message);
+  view.setUint16(0, type);
+  view.setUint16(2, attributes);
+  view.setUint32(4, 0x2112A442);
+  message.fillRange(8, 20, id);
+  return message;
+}
+
+Uint8List channelData(int length) {
+  final message = Uint8List(4 + length);
+  ByteData.sublistView(message)
+    ..setUint16(0, 0x4000)
+    ..setUint16(2, length);
+  for (var i = 0; i < length; i++) {
+    message[4 + i] = i + 1;
+  }
+  return message;
+}
+
+/// A stand-in TURN server on plain TCP: the frames each connection sent, in order.
+class StandIn {
+  StandIn._(this.server) {
+    server.listen((socket) {
+      final number = sockets.length + 1;
+      sockets.add(socket);
+      var pending = Uint8List(0);
+      socket.listen((chunk) {
+        pending = Uint8List.fromList([...pending, ...chunk]);
+        while (pending.length >= 4) {
+          final length = (pending[2] << 8) | pending[3];
+          final total = pending[0] >> 6 == 0 ? 20 + length : (4 + length + 3) & ~3;
+          if (pending.length < total) break;
+          _frames.add((number, pending.sublist(0, total)));
+          pending = pending.sublist(total);
+        }
+      }, onError: (Object _) {});
+    });
+  }
+
+  static Future<StandIn> start() async => StandIn._(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0));
+  final ServerSocket server;
+  final List<Socket> sockets = [];
+  final StreamController<(int, Uint8List)> _frames = StreamController();
+  late final StreamIterator<(int, Uint8List)> _next = StreamIterator(_frames.stream);
+
+  /// The next frame: the number of the connection it came on, and its bytes.
+  Future<(int, Uint8List)> next() async {
+    if (!await _next.moveNext().timeout(const Duration(seconds: 5))) throw StateError('closed');
+    return _next.current;
+  }
+}
+
+void main() {
+  test('libjuice gets the STUN servers, the first UDP TURN server and the bridge to TLS on 443', () async {
+    String? bridged;
+    Future<int?> port(String host, int port) async {
+      bridged = '$host:$port';
+      return 50000;
+    }
+
+    final routed = await routeIceServersWith(served, port, tlsOnly: false);
+    expect(bridged, 'turn.example.net:443');
+    expect(routed, [served[0], served[1], served[2], 'turn:$user:$pass@127.0.0.1:50000?transport=udp']);
+    expect(await routeIceServersWith(served, port, tlsOnly: true), [served[0], served[1], 'turn:$user:$pass@127.0.0.1:50000?transport=udp'],
+        reason: '--turn-tls-only leaves the bridge as the only relay');
+    expect(await routeIceServersWith(served, (_, _) async => null), same(served), reason: 'a bridge that can not start changes nothing');
+    expect(await routeIceServersWith(routed, port), routed, reason: 'a list already routed is not routed again');
+    final stunOnly = ['stun:stun.example.net:3478'];
+    expect(await routeIceServersWith(stunOnly, port), same(stunOnly));
+    expect(await routeIceServersWith(const [], port), isEmpty, reason: 'on the home network there are no servers');
+    bridged = null;
+    await routeIceServersWith([served[0], served[2], served[3]], port);
+    expect(bridged, 'turn.example.net:3478', reason: 'without TLS, TURN over TCP is bridged');
+  });
+
+  test('the bridge frames what libjuice sends as TURN over a stream does, and hands back what the server says', () async {
+    final standIn = await StandIn.start();
+    addTearDown(() => standIn.server.close());
+    var connects = 0;
+    final bridge = await TurnBridge.start('turn.example.net', 443, connect: (host, port, timeout) {
+      connects++;
+      return Socket.connect(InternetAddress.loopbackIPv4, standIn.server.port);
+    });
+    addTearDown(bridge.close);
+    final first = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final second = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(first.close);
+    addTearDown(second.close);
+    final received = StreamIterator(first.where((e) => e == RawSocketEvent.read).map((_) => first.receive()).where((d) => d != null));
+    // Dart's send takes nothing while the socket is busy (on Windows, while the last send is under way): try again.
+    Future<void> send(RawDatagramSocket from, List<int> bytes) async {
+      while (from.send(bytes, InternetAddress.loopbackIPv4, bridge.localPort) == 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+    }
+
+    final allocate = stun(0x0003, 1);
+    await send(first, allocate);
+    await send(first, allocate);
+    final authenticated = stun(0x0003, 1, 8);
+    await send(first, authenticated);
+    final data = channelData(5);
+    await send(first, data);
+    expect((await standIn.next()).$2, allocate);
+    expect((await standIn.next()).$2, authenticated, reason: 'the Allocate with credentials goes too, under the same id');
+    final padded = (await standIn.next()).$2;
+    expect(padded.length, 12, reason: 'ChannelData is padded to four bytes on the stream');
+    expect(padded.sublist(0, 9), data);
+
+    final indication = stun(0x0016, 3);
+    await send(first, indication);
+    await send(first, indication);
+    expect((await standIn.next()).$2, indication);
+    expect((await standIn.next()).$2, indication, reason: 'indications are sent each time');
+
+    await send(first, [0x80, 0, 0, 0, 1, 2, 3, 4]);
+    await send(first, stun(0x0003, 4).sublist(0, 19));
+    await send(second, stun(0x0003, 5));
+    final other = await standIn.next();
+    expect(other.$1, 2, reason: 'another libjuice socket gets a connection of its own');
+    expect(other.$2, stun(0x0003, 5), reason: 'and what is neither STUN nor ChannelData is not sent');
+
+    final reply = channelData(6);
+    final success = stun(0x0103, 1, 4);
+    standIn.sockets[0].add([...reply, 0, 0, ...success]);
+    // Split across reads, as TCP may deliver it.
+    expect(await received.moveNext(), isTrue);
+    expect(received.current!.data, reply);
+    expect(await received.moveNext(), isTrue);
+    expect(received.current!.data, success, reason: 'one datagram each, without the padding');
+    final partial = stun(0x0101, 7, 8);
+    standIn.sockets[0].add(partial.sublist(0, 10));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    standIn.sockets[0].add(partial.sublist(10));
+    expect(await received.moveNext(), isTrue);
+    expect(received.current!.data, partial, reason: 'a message split across reads arrives whole');
+
+    await standIn.sockets[0].close();
+    standIn.sockets[0].destroy();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    await send(first, stun(0x0003, 6));
+    final again = await standIn.next();
+    expect(again.$1, 3, reason: 'when the server closes the connection, the next message opens a new one');
+    expect(connects, 3);
+  });
+
+  test('after a failed connection the bridge waits before dialling again', () async {
+    var tries = 0;
+    final bridge = await TurnBridge.start('turn.example.net', 443, connect: (host, port, timeout) async {
+      tries++;
+      throw const SocketException('refused');
+    });
+    addTearDown(bridge.close);
+    final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(socket.close);
+    for (var i = 0; i < 5; i++) {
+      while (socket.send(stun(0x0003, 10 + i), InternetAddress.loopbackIPv4, bridge.localPort) == 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(tries, 1);
+  });
+}

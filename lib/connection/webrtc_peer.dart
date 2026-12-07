@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'transport.dart';
+import 'turn_bridge.dart';
 
 const String channelLabel = 'remote-v1';
 
@@ -61,7 +62,7 @@ class WebRtcPeerLink extends PeerLink {
   }
 
   static Future<PeerLink> create(List<String> iceServers, bool forceRelay) async {
-    final pc = RtcPeer.create(iceServers: iceServers, relayOnly: forceRelay || debugRelayOnly);
+    final pc = RtcPeer.create(iceServers: await routeIceServers(iceServers), relayOnly: forceRelay || debugRelayOnly);
     try {
       final channel = pc.createChannel(channelLabel);
       final media = pc.createChannel(mediaLabel);
@@ -179,7 +180,7 @@ class WebRtcMediaLane extends MediaLane {
   }
 
   static Future<MediaLane> create(List<String> iceServers, bool forceRelay) async {
-    final pc = RtcPeer.create(iceServers: iceServers, relayOnly: forceRelay || debugRelayOnly);
+    final pc = RtcPeer.create(iceServers: await routeIceServers(iceServers), relayOnly: forceRelay || debugRelayOnly);
     try {
       return WebRtcMediaLane._(pc, pc.createChannel(mediaLabel));
     } catch (_) {

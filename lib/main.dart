@@ -15,6 +15,7 @@ import 'background/background_link.dart';
 import 'connection/lan_socket.dart';
 import 'connection/local_network.dart';
 import 'connection/remote_connection.dart';
+import 'connection/turn_bridge.dart';
 import 'connection/webrtc_peer.dart';
 import 'debug/loopback.dart';
 import 'debug/preview.dart';
@@ -69,6 +70,8 @@ Future<void> main(List<String> args) async {
     final paired = args.where((a) => a.startsWith('--paired-pc=')).map((a) => PairedPc.fromJson(jsonDecode(decode(a.substring(12))))).firstOrNull;
     if (paired != null) await store.save([paired]);
     debugRelayOnly = args.contains('--relay-only');
+    // `--turn-tls-only`: the relay only over TLS (turn_bridge.dart), as where a VPN or network lets no UDP out.
+    debugTurnTlsOnly = args.contains('--turn-tls-only');
     PhoneSound.debugSoundDevice = args.where((a) => a.startsWith('--sound-device=')).map((a) => a.substring(15)).firstOrNull;
     // `--open-log=<file>`: the steps of each video's opening and how long each took (PlaybackOpenTrace), and with
     // `--mpv-log` libmpv's own log between them. `--vo=<output>`: libmpv's video output, as `null` on an emulator
