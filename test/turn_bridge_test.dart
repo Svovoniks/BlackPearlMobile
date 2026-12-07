@@ -47,6 +47,8 @@ class StandIn {
     server.listen((socket) {
       final number = sockets.length + 1;
       sockets.add(socket);
+      final done = Completer<void>();
+      closed.add(done.future);
       var pending = Uint8List(0);
       socket.listen((chunk) {
         pending = Uint8List.fromList([...pending, ...chunk]);
@@ -57,13 +59,16 @@ class StandIn {
           _frames.add((number, pending.sublist(0, total)));
           pending = pending.sublist(total);
         }
-      }, onError: (Object _) {});
+      }, onError: (Object _) {}, onDone: done.complete);
     });
   }
 
   static Future<StandIn> start() async => StandIn._(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0));
   final ServerSocket server;
   final List<Socket> sockets = [];
+
+  /// Completes as each connection is closed by the other side.
+  final List<Future<void>> closed = [];
   final StreamController<(int, Uint8List)> _frames = StreamController();
   late final StreamIterator<(int, Uint8List)> _next = StreamIterator(_frames.stream);
 
@@ -77,24 +82,27 @@ class StandIn {
 void main() {
   test('libjuice gets the STUN servers, the first UDP TURN server and the bridge to TLS on 443', () async {
     String? bridged;
-    Future<int?> port(String host, int port) async {
-      bridged = '$host:$port';
+    Future<int?> port(String host, int port, bool tls) async {
+      bridged = '$host:$port${tls ? ' tls' : ''}';
       return 50000;
     }
 
     final routed = await routeIceServersWith(served, port, tlsOnly: false);
-    expect(bridged, 'turn.example.net:443');
-    expect(routed, [served[0], served[1], served[2], 'turn:$user:$pass@127.0.0.1:50000?transport=udp']);
+    expect(bridged, 'turn.example.net:443 tls');
+    expect(routed, [served[0], served[1], served[5], 'turn:$user:$pass@127.0.0.1:50000?transport=udp'],
+        reason: 'the UDP TURN server on 443, which more networks let through');
+    expect((await routeIceServersWith([served[0], served[2], served[7]], port))[1], served[2],
+        reason: 'without one on 443, the first UDP TURN server');
     expect(await routeIceServersWith(served, port, tlsOnly: true), [served[0], served[1], 'turn:$user:$pass@127.0.0.1:50000?transport=udp'],
         reason: '--turn-tls-only leaves the bridge as the only relay');
-    expect(await routeIceServersWith(served, (_, _) async => null), same(served), reason: 'a bridge that can not start changes nothing');
+    expect(await routeIceServersWith(served, (_, _, _) async => null), same(served), reason: 'a bridge that can not start changes nothing');
     expect(await routeIceServersWith(routed, port), routed, reason: 'a list already routed is not routed again');
     final stunOnly = ['stun:stun.example.net:3478'];
     expect(await routeIceServersWith(stunOnly, port), same(stunOnly));
     expect(await routeIceServersWith(const [], port), isEmpty, reason: 'on the home network there are no servers');
     bridged = null;
     await routeIceServersWith([served[0], served[2], served[3]], port);
-    expect(bridged, 'turn.example.net:3478', reason: 'without TLS, TURN over TCP is bridged');
+    expect(bridged, 'turn.example.net:3478', reason: 'without TLS, TURN over TCP is bridged, over plain TCP');
   });
 
   test('the bridge frames what libjuice sends as TURN over a stream does, and hands back what the server says', () async {
@@ -159,13 +167,51 @@ void main() {
     expect(await received.moveNext(), isTrue);
     expect(received.current!.data, partial, reason: 'a message split across reads arrives whole');
 
+    // libjuice repeats a request whose answer it lost: the answer goes to it again, and the server is not asked twice.
+    await send(first, authenticated);
+    expect(await received.moveNext(), isTrue);
+    expect(received.current!.data, success, reason: 'a request answered already gets its answer again');
+    await send(first, allocate);
+    await send(first, indication);
+    expect((await standIn.next()).$2, indication,
+        reason: 'an earlier request under its id, which the server answered for the later one, gets nothing and is not sent');
+
     await standIn.sockets[0].close();
     standIn.sockets[0].destroy();
     await Future<void>.delayed(const Duration(milliseconds: 200));
-    await send(first, stun(0x0003, 6));
+    await send(first, stun(0x0004, 6));
     final again = await standIn.next();
     expect(again.$1, 3, reason: 'when the server closes the connection, the next message opens a new one');
     expect(connects, 3);
+
+    // A new libjuice socket on the port of one that closed starts with an Allocate under a new id.
+    await send(first, stun(0x0003, 7));
+    final replaced = await standIn.next();
+    expect(replaced.$1, 4, reason: 'an Allocate under a new id gets a new connection');
+    await standIn.closed[2].timeout(const Duration(seconds: 5));
+  });
+
+  test('TURN over TCP is bridged over plain TCP, and a connection with nothing on it closes once idle', () async {
+    final standIn = await StandIn.start();
+    addTearDown(() => standIn.server.close());
+    final bridge = await TurnBridge.start('127.0.0.1', standIn.server.port, tls: false);
+    addTearDown(bridge.close);
+    final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(socket.close);
+    final (idle, check) = (TurnBridge.idle, TurnBridge.idleCheck);
+    TurnBridge.idle = const Duration(milliseconds: 400);
+    TurnBridge.idleCheck = const Duration(milliseconds: 100);
+    addTearDown(() {
+      TurnBridge.idle = idle;
+      TurnBridge.idleCheck = check;
+    });
+    while (socket.send(stun(0x0003, 8), InternetAddress.loopbackIPv4, bridge.localPort) == 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+    }
+    expect((await standIn.next()).$2, stun(0x0003, 8), reason: 'no TLS handshake comes first');
+    final clock = Stopwatch()..start();
+    await standIn.closed[0].timeout(const Duration(seconds: 5));
+    expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
   });
 
   test('after a failed connection the bridge waits before dialling again', () async {

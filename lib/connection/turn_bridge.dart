@@ -10,14 +10,15 @@ import '../diagnostics/trail.dart';
 /// A relay that still works where UDP doesn't get out. libdatachannel here gathers through libjuice, which reaches TURN
 /// servers over UDP only: it skips `turn:…?transport=tcp` and `turns:` URLs ("TURN transports TCP and TLS are not
 /// supported with libjuice"). Behind a VPN or network that carries only TCP, the phone then has no relay, and away from
-/// home nothing reaches the PC. So one of the room server's TURN-over-TLS URLs is bridged: libjuice speaks TURN over UDP
-/// to a socket on 127.0.0.1, and each of its sockets gets a TLS connection of its own to the TURN server (TURN allocates
-/// per connection), carrying the same messages as RFC 8656 frames them on a stream. The credentials stay in the URL
-/// libjuice is given; the bridge never reads them. The desktop app does the same (TurnOverTls.cs).
+/// home nothing reaches the PC. So one of the room server's TURN-over-TLS URLs (or, without one, TURN over TCP) is
+/// bridged: libjuice speaks TURN over UDP to a socket on 127.0.0.1, and each of its sockets gets a connection of its own
+/// to the TURN server (TURN allocates per connection), carrying the same messages as RFC 8656 frames them on a stream. The
+/// credentials stay in the URL libjuice is given; the bridge never reads them. The desktop app does the same
+/// (TurnOverTls.cs).
 ///
-/// libjuice takes at most two UDP TURN servers, chosen at random from the list, so the list it gets has exactly two: the
-/// first UDP one the server gave, and the bridge. With UDP working, the UDP relay serves as before; either relay is only
-/// used when no direct route exists.
+/// libjuice takes at most two UDP TURN servers, chosen at random from the list, so the list it gets has exactly two: one
+/// UDP server from the room server's list (the one on port 443 when there is one, which more networks let through), and
+/// the bridge. With UDP working, the UDP relay serves as before; either relay is only used when no direct route exists.
 Future<List<String>> routeIceServers(List<String> servers) => routeIceServersWith(servers, _bridgePort);
 
 /// Debug builds' `--turn-tls-only`: the bridged relay alone, to try the TLS path on a network where UDP works.
@@ -25,26 +26,30 @@ bool debugTurnTlsOnly = false;
 
 final Map<String, Future<TurnBridge?>> _bridges = {};
 
-Future<int?> _bridgePort(String host, int port) async {
-  final bridge = await _bridges.putIfAbsent('${host.toLowerCase()}:$port', () async {
+Future<int?> _bridgePort(String host, int port, bool tls) async {
+  final key = '${host.toLowerCase()}:$port:$tls';
+  final bridge = await _bridges.putIfAbsent(key, () async {
     try {
-      return await TurnBridge.start(host, port);
+      return await TurnBridge.start(host, port, tls: tls);
     } on Object {
       Trail.note('link', 'relay over TLS unavailable');
       return null;
     }
   });
+  // A bridge that couldn't start is tried again for the next connection.
+  if (bridge == null) _bridges.remove(key);
   return bridge?.localPort;
 }
 
 @visibleForTesting
 Future<List<String>> routeIceServersWith(
   List<String> servers,
-  Future<int?> Function(String host, int port) bridgePort, {
+  Future<int?> Function(String host, int port, bool tls) bridgePort, {
   bool? tlsOnly,
 }) async {
   final kept = <String>[];
   String? udp;
+  var udpPort = 0;
   TurnUrl? stream;
   var streamRank = 0;
   for (final server in servers) {
@@ -54,7 +59,10 @@ Future<List<String>> routeIceServersWith(
       continue;
     }
     if (!url.stream) {
-      udp ??= server;
+      if (udp == null || udpPort != 443 && url.port == 443) {
+        udp = server;
+        udpPort = url.port;
+      }
       continue;
     }
     // TLS on 443 looks like any HTTPS connection, which nearly every network and VPN lets through.
@@ -65,7 +73,7 @@ Future<List<String>> routeIceServersWith(
     }
   }
   if (stream == null) return servers;
-  final port = await bridgePort(stream.host, stream.port);
+  final port = await bridgePort(stream.host, stream.port, stream.tls);
   if (port == null) return servers;
   if (udp != null && !(tlsOnly ?? debugTurnTlsOnly)) kept.add(udp);
   kept.add('turn:${stream.userInfo}@127.0.0.1:$port?transport=udp');
@@ -119,7 +127,7 @@ class TurnUrl {
   }
 }
 
-/// Makes the connection to the TURN server: TLS, or in tests plain TCP to a stand-in.
+/// Makes the connection to the TURN server: TLS or plain TCP, or in tests a connection to a stand-in.
 typedef TurnConnect = Future<Socket> Function(String host, int port, Duration timeout);
 
 Future<Socket> _connectTls(String host, int port, Duration timeout) async {
@@ -128,7 +136,13 @@ Future<Socket> _connectTls(String host, int port, Duration timeout) async {
   return socket;
 }
 
-/// One TURN server reached over TLS, for any number of libjuice sockets: each gets its own connection.
+Future<Socket> _connectTcp(String host, int port, Duration timeout) async {
+  final socket = await Socket.connect(host, port, timeout: timeout);
+  socket.setOption(SocketOption.tcpNoDelay, true);
+  return socket;
+}
+
+/// One TURN server reached over TLS (or TCP), for any number of libjuice sockets: each gets its own connection.
 class TurnBridge {
   TurnBridge._(this._host, this._port, this._socket, this._connect) {
     _socket.listen((event) {
@@ -145,15 +159,20 @@ class TurnBridge {
     _socket.writeEventsEnabled = false;
   }
 
-  static Future<TurnBridge> start(String host, int port, {TurnConnect connect = _connectTls}) async {
+  static Future<TurnBridge> start(String host, int port, {bool tls = true, TurnConnect? connect}) async {
     final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
-    return TurnBridge._(host, port, socket, connect);
+    return TurnBridge._(host, port, socket, connect ?? (tls ? _connectTls : _connectTcp));
   }
 
   /// Larger than the 10 minutes an allocation lasts unrefreshed: by then the server has let go of it too.
   @visibleForTesting
   static Duration idle = const Duration(minutes: 11);
-  static const _maxUpstreams = 64;
+
+  /// How often a connection checks whether it has been idle that long.
+  @visibleForTesting
+  static Duration idleCheck = const Duration(minutes: 1);
+  static const _maxUpstreams = 256;
+  static const _remembered = 64;
   static const _connectTimeout = Duration(seconds: 10);
 
   /// After a connection fails, new ones wait this long, so a TURN server that can't be reached isn't dialled again for
@@ -205,14 +224,30 @@ class TurnBridge {
     final frame = streamFrame(datagram.data);
     if (frame == null) return;
     final key = '${datagram.address.address}:${datagram.port}';
+    final allocate = _allocate(frame);
     var upstream = _upstreams[key];
+    if (upstream != null && allocate != null && upstream._allocate != allocate) {
+      // An Allocate under another transaction id than the one the connection was made for: a new libjuice socket on the
+      // port of one that closed (libjuice doesn't release its allocation as it ends), or libjuice allocating again after
+      // losing the allocation. Either way it needs a connection of its own; on the old one the server would refuse it.
+      upstream.close();
+      upstream = null;
+    }
     if (upstream == null) {
       if (_upstreams.length >= _maxUpstreams || DateTime.now().isBefore(_refusedUntil)) return;
-      upstream = _upstreams[key] = _Upstream(this, key, datagram.address, datagram.port);
+      upstream = _upstreams[key] = _Upstream(this, key, datagram.address, datagram.port, allocate);
       unawaited(upstream.run());
     }
     upstream.post(frame);
   }
+
+  /// The transaction id of an Allocate request, or null for anything else.
+  static String? _allocate(Uint8List frame) =>
+      frame[0] == 0 && frame[1] == 3 ? String.fromCharCodes(Uint8List.sublistView(frame, 4, 20)) : null;
+
+  /// A STUN response's transaction id (success or error), or null for anything else.
+  static String? _response(Uint8List message) =>
+      message.length >= 20 && message[0] >> 6 == 0 && message[0] & 1 != 0 ? String.fromCharCodes(Uint8List.sublistView(message, 4, 20)) : null;
 
   /// A datagram from libjuice as it goes on the stream, or null when it is neither a STUN message nor ChannelData.
   @visibleForTesting
@@ -246,32 +281,53 @@ class TurnBridge {
 }
 
 class _Upstream {
-  _Upstream(this._bridge, this._key, this._address, this._port);
+  _Upstream(this._bridge, this._key, this._address, this._port, this._allocate);
 
   final TurnBridge _bridge;
   final String _key;
   final InternetAddress _address;
   final int _port;
+
+  /// The transaction id of the Allocate this connection was made for, if any.
+  final String? _allocate;
   Socket? _socket;
   bool _closed = false;
   final List<Uint8List> _waiting = [];
 
   /// libjuice retransmits requests that go unanswered, as over UDP; on a stream they must be sent once, and a second
-  /// Allocate would only be refused.
+  /// Allocate would only be refused. When the answer to one has come, a repeat of it means the answer didn't reach
+  /// libjuice, so it is sent to libjuice again.
   final Set<String> _requests = {};
   final Queue<String> _requestOrder = Queue();
+
+  /// The answers, by the request they answer: the last one sent under the transaction id (the Allocate repeated with
+  /// credentials has the id of the one the server asked for them on).
+  final Map<String, String> _lastRequest = {};
+  final Map<String, Uint8List> _responses = {};
   final BytesBuilder _incoming = BytesBuilder(copy: false);
+  final Stopwatch _quiet = Stopwatch()..start();
   Timer? _idle;
 
   void post(Uint8List frame) {
     if (_closed) return;
     final request = TurnBridge._request(frame);
     if (request != null) {
-      if (!_requests.add(request)) return;
+      if (!_requests.add(request)) {
+        final answer = _responses[request];
+        if (answer != null) _bridge._sendTo(answer, _address, _port);
+        return;
+      }
       _requestOrder.add(request);
-      if (_requestOrder.length > 64) _requests.remove(_requestOrder.removeFirst());
+      _lastRequest[request.substring(4, 20)] = request;
+      if (_requestOrder.length > TurnBridge._remembered) {
+        final forgotten = _requestOrder.removeFirst();
+        _requests.remove(forgotten);
+        _responses.remove(forgotten);
+        final id = forgotten.substring(4, 20);
+        if (_lastRequest[id] == forgotten) _lastRequest.remove(id);
+      }
     }
-    _touch();
+    _quiet.reset();
     final socket = _socket;
     if (socket == null) {
       if (_waiting.length < 512) _waiting.add(frame);
@@ -280,14 +336,11 @@ class _Upstream {
     }
   }
 
-  void _touch() {
-    _idle?.cancel();
-    _idle = Timer(TurnBridge.idle, close);
-  }
-
   Future<void> run() async {
     final clock = Stopwatch()..start();
-    _touch();
+    _idle = Timer.periodic(TurnBridge.idleCheck, (_) {
+      if (_quiet.elapsed >= TurnBridge.idle) close();
+    });
     final Socket socket;
     try {
       socket = await _bridge._connect(_bridge._host, _bridge._port, TurnBridge._connectTimeout);
@@ -311,7 +364,7 @@ class _Upstream {
   }
 
   void _read(Uint8List chunk) {
-    _touch();
+    _quiet.reset();
     _incoming.add(chunk);
     if (_incoming.length < 4) return;
     final buffer = _incoming.takeBytes();
@@ -330,7 +383,11 @@ class _Upstream {
           return;
       }
       if (buffer.length - at < padded) break;
-      _bridge._sendTo(Uint8List.sublistView(buffer, at, at + size), _address, _port);
+      final message = Uint8List.sublistView(buffer, at, at + size);
+      final id = TurnBridge._response(message);
+      final request = id == null ? null : _lastRequest[id];
+      if (request != null) _responses[request] = Uint8List.fromList(message);
+      _bridge._sendTo(message, _address, _port);
       at += padded;
     }
     if (at < buffer.length) _incoming.add(Uint8List.sublistView(buffer, at));

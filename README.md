@@ -252,6 +252,9 @@ video whose output is made before the file opens may not play at all there.
 `--relay-only` takes every connection to the PC through the room server's relay, for trying what the app does away from
 home (media links, conversions, shorter reads) on an emulator, which otherwise always finds a direct path to a PC on
 the same computer and counts as at home. It needs a room server that hands out a relay.
+`--turn-tls-only` reaches that relay only over TLS (`lib/connection/turn_bridge.dart`), as on a network or VPN that
+lets no UDP out; with `--relay-only` every connection then goes that way. The desktop app's `BLACKPEARL_TURN_TLS=only`
+does the same on the PC's side.
 
 Building for Windows needs symlinks for plugins. Without Developer Mode, run `tool/link-windows-plugins.ps1` after
 `flutter pub get`; it makes directory junctions instead. flutter_secure_storage's Windows plugin needs Visual Studio's
