@@ -273,7 +273,7 @@ class PreviewApp extends StatelessWidget {
         ),
       ),
       'chooser' => const _ChooserPreview(),
-      'missing' || 'add-title' => titlesPreview(screen),
+      'missing' || 'versions' || 'add-title' => titlesPreview(screen),
       'player' || 'player-upnext' || 'player-movie' => _PlayerPreview(video: video, screen: screen),
       'settings' => SettingsScreen(
         model: AppModel(store: PairedPcStore(MemorySecretStore()), connect: (_, {onPaired, onPcName}) => throw UnsupportedError('preview')),

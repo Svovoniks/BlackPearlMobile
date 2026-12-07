@@ -1,3 +1,5 @@
+import 'dart:ui' show Tristate;
+
 import 'package:blackpearl_mobile/connection/remote_link.dart';
 import 'package:blackpearl_mobile/debug/titles_preview.dart';
 import 'package:blackpearl_mobile/protocol/library.dart';
@@ -29,6 +31,8 @@ void main() {
     final standIn = TitlesStandIn(delay: Duration.zero);
     await _phone(tester, ShowScreen(link: standIn.link, show: TitlesStandIn.show, season: TitlesStandIn.season, actions: _actions));
     expect(_asked(standIn, 'browse').single['missing'], isTrue, reason: 'a PC that offers missing is asked for placeholders');
+    expect(_asked(standIn, 'versions'), isEmpty, reason: "a PC that doesn't offer versions isn't asked for them");
+    expect(find.text('VERSION'), findsNothing);
     expect(find.text('1 episode missing'), findsOneWidget);
     expect(find.text('Missing · aired Jan 5, 2024'), findsOneWidget);
     expect(find.text('Upcoming · airs Jan 5, 2099'), findsOneWidget);
@@ -140,5 +144,41 @@ void main() {
     expect(const BrowseRequest(query: 'x').toJson().containsKey('missing'), isFalse);
     expect(const BrowseRequest(query: 'x').withMissing(true).toJson()['missing'], isTrue);
     expect(const LinkStatus(LinkPhase.connected).isConnected, isTrue);
+  });
+
+  testWidgets("a show's versions are listed over its season, and picking one lists the season again in it", (tester) async {
+    final standIn = TitlesStandIn(delay: Duration.zero, versions: true);
+    await _phone(tester, ShowScreen(link: standIn.link, show: TitlesStandIn.show, season: TitlesStandIn.season, actions: _actions));
+    expect(_asked(standIn, 'versions').single, {'id': 'harbor-1', 'season': 1});
+    expect(find.text('VERSION'), findsOneWidget);
+    expect(find.bySemanticsLabel('Version: 1080p WEB'), findsOneWidget);
+    expect(tester.getSemantics(find.bySemanticsLabel('Version: 1080p WEB')).flagsCollection.isSelected, Tristate.isTrue);
+    expect(_asked(standIn, 'browse'), hasLength(1));
+
+    await tester.tap(find.text('720p HDTV'));
+    await tester.pumpAndSettle();
+    expect(_asked(standIn, 'choose-version').single, {'id': 'harbor-1', 'version': '720p HDTV', 'season': 1});
+    expect(_asked(standIn, 'browse'), hasLength(2), reason: 'the season lists its episodes again, in the chosen release');
+    expect(_asked(standIn, 'versions'), hasLength(2));
+    expect(tester.getSemantics(find.bySemanticsLabel('Version: 720p HDTV')).flagsCollection.isSelected, Tristate.isTrue);
+
+    // Tapping the one already chosen asks nothing.
+    await tester.tap(find.text('720p HDTV'));
+    await tester.pumpAndSettle();
+    expect(_asked(standIn, 'choose-version'), hasLength(1));
+  });
+
+  testWidgets("a version the PC no longer has says so, and the one listed stays picked", (tester) async {
+    final standIn = TitlesStandIn(delay: Duration.zero, versions: true);
+    standIn.link.answer = (type, fields) async {
+      if (type == 'choose-version') throw const RemoteRequestException('gone', "That version is no longer in the PC's library.");
+      return standIn.answer(type, fields);
+    };
+    await _phone(tester, ShowScreen(link: standIn.link, show: TitlesStandIn.show, actions: _actions));
+    expect(standIn.link.asked.where((a) => a.$1 == 'versions').single.$2, {'id': 'harbor-1'}, reason: "the show's page asks for the whole show's");
+    await tester.tap(find.text('720p HDTV'));
+    await tester.pumpAndSettle();
+    expect(find.text("That version is no longer in the PC's library."), findsOneWidget);
+    expect(tester.getSemantics(find.bySemanticsLabel('Version: 1080p WEB')).flagsCollection.isSelected, Tristate.isTrue);
   });
 }

@@ -272,7 +272,7 @@ PC → phone:
 resume point and watched mark. A failure is an `error` with code `browse` and the `request`.
 
 BlackPearl's window starts the phone remote before it has read its library. After 0.3.144 a library request (`browse`,
-`queues`, `watch`, `play`, `progress`, `mark-watched`, `hide-continue`) that arrives meanwhile waits for it, up to 15 seconds, and past that is an
+`queues`, `watch`, `play`, `progress`, `mark-watched`, `hide-continue`, `versions`, `choose-version`) that arrives meanwhile waits for it, up to 15 seconds, and past that is an
 `error` with code `loading` and the `request` (a `progress` is dropped). Earlier PCs answered from an empty library,
 so a phone that connected that early got an empty Home; the phone loads an empty list again whenever the link comes
 back.
@@ -391,6 +391,23 @@ on the PC or on a phone; its resume points and watched marks stay as they were. 
 without `hidden` it is taken out. The PC answers `{"type":"done","request":<n>}` once saved, or an `error` with code
 `invalid` (`hidden` isn't true or false) or `gone` (the video left the library), and the `request`. It needs no
 `canStart`.
+
+### A show's versions
+
+When the library holds several files of one episode, such as a 1080p and a 720p release in two folders, or a colour and
+a black-and-white one, they are versions of it. The PC names each by the words that tell it apart from the others (its
+Version pills on an episode's page), and remembers one per show: its seasons list that release of each episode, and
+Next and a show's episode order follow it. A PC whose welcome lists `versions` (from 0.3.188) lets the phone choose it.
+
+Phone → PC: `{"type":"versions","request":<n>,"id":"…","season":1}`, with the `id` of an entry of the show (a show's,
+season's or episode's) and, for one season's, its number. The PC answers
+`{"type":"versions","request":<n>,"versions":["1080p WEB","720p HDTV"],"chosen":"1080p WEB"}`: the names of the
+releases its episodes come in, those of the most episodes first (at most 8), and the one its seasons list now (null
+when none of them). `versions` is empty when there is nothing to choose. Phone → PC:
+`{"type":"choose-version","request":<n>,"id":"…","version":"720p HDTV","season":1}` makes one the show's, as a Version
+pill on the PC does. The PC answers `{"type":"done","request":<n>}` once saved, or an `error` with code `gone` (the show
+left the library, or has no such version), and the `request`. Its season pages then list that release; the phone lists
+them again. It needs no `canStart`.
 
 ### Queues
 
