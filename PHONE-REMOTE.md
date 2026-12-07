@@ -14,6 +14,16 @@ desktop app, the room server and the phone app. A copy lives in both repositorie
   PC's place or insert itself: the SDP carries the DTLS fingerprints, and a forged SDP fails the signature.
 - ICE finds the local network path by itself when both are at home. When no direct path exists, TURN carries the
   link.
+- Both apps reach TURN servers through libdatachannel over libjuice, which speaks TURN over UDP only and skips the
+  server's `?transport=tcp` and `turns:` URLs. Where UDP doesn't get out (a VPN or network that carries only TCP), a
+  side would have no relay. So each app bridges one of them, TURN over TLS on port 443 when the server gives one (without
+  any over TLS, TURN over TCP): libjuice speaks TURN over UDP to a socket on 127.0.0.1, and each of its sockets gets a
+  connection of its own to the TURN server, carrying the same messages as RFC 8656 frames them on a stream. libjuice
+  takes at most two UDP TURN servers, so it is given one UDP server from the server's list (the one on port 443 when
+  there is one, else the first) and the bridge. Either relay is used only when no direct path
+  works, and the UDP one normally wins over the bridge, whose relay is ready later. The PC does so from 0.3.191
+  (`BLACKPEARL_TURN_TLS=off` leaves the list as the server sent it, `only` keeps the bridge alone), BlackPearl Mobile
+  from 0.12.42 (debug builds' `--turn-tls-only` keeps the bridge alone). Nothing changes on the wire between them.
 
 ## Identities and keys
 
