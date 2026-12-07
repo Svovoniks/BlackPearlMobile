@@ -210,6 +210,10 @@ abstract final class CrashReports {
 /// How long a video takes to open on the phone: from the request to play it until the player shows it (`ok`), it
 /// fails (`internal_error`), something else replaces it or it opens paused (`cancelled`), or nothing happens for two minutes
 /// (`deadline_exceeded`). It carries how it was opened, never what.
+///
+/// Its steps are timed one after the other ([stage]), each until the next begins or the opening ends: `ask` (until the
+/// PC answers), `open` (until libmpv has the address), `load` (until libmpv has read what the file holds) and `show`
+/// (until it says where it is, with its first picture).
 class PlaybackOpenTrace {
   PlaybackOpenTrace._(this._span) {
     if (_span != null) {
@@ -221,6 +225,7 @@ class PlaybackOpenTrace {
   /// screen) or `recovery`; [network]: `home`, `away` or `relayed`.
   factory PlaybackOpenTrace.start({required String kind, required String network}) {
     Trail.note('playback', 'opening', {'kind': kind, 'network': network});
+    debugLog?.call('opening $kind $network');
     if (!Sentry.isEnabled) return PlaybackOpenTrace._(null);
     final span = Sentry.startTransaction('playback.open', 'playback', bindToScope: false)
       ..setTag('playback.kind', kind)
@@ -229,19 +234,48 @@ class PlaybackOpenTrace {
   }
 
   ISentrySpan? _span;
+  ISentrySpan? _stage;
   Timer? _deadline;
   bool _ended = false;
+  final Stopwatch _clock = Stopwatch()..start();
 
-  void opened() => _finish(const SpanStatus.ok(), 'showing');
+  /// Debug builds: each step of each opening as it begins, and how it ended, with the milliseconds since it was asked for.
+  static void Function(String line)? debugLog;
+
+  /// The step the opening is at from now on.
+  void stage(String name) {
+    if (_ended) return;
+    debugLog?.call('$name ${_clock.elapsedMilliseconds}');
+    final span = _span;
+    if (span == null) return;
+    _endStage(const SpanStatus.ok());
+    _stage = span.startChild('playback.open.stage', description: name);
+  }
+
+  void _endStage(SpanStatus status) {
+    final stage = _stage;
+    _stage = null;
+    if (stage != null) unawaited(stage.finish(status: status).catchError((Object _) {}));
+  }
+
+  /// [bytes]: how much of the video the player read before it showed it.
+  void opened({int? bytes}) {
+    if (bytes != null && !_ended) _span?.setMeasurement('bytes', bytes, unit: InformationSentryMeasurementUnit.byte);
+    _finish(const SpanStatus.ok(), 'showing', bytes: bytes);
+  }
+
   void failed() => _finish(const SpanStatus.internalError(), 'failed to open');
   void cancelled() => _finish(const SpanStatus.cancelled(), 'opening stopped');
 
-  void _finish(SpanStatus status, String outcome) {
+  void _finish(SpanStatus status, String outcome, {int? bytes}) {
     _deadline?.cancel();
     if (!_ended) {
       _ended = true;
       Trail.note('playback', outcome);
+      debugLog?.call('$outcome ${_clock.elapsedMilliseconds}${bytes == null ? '' : ' after $bytes bytes'}');
     }
+    // The step under way when an opening failed or stopped carries how it ended.
+    _endStage(status);
     final span = _span;
     if (span == null) return;
     _span = null;

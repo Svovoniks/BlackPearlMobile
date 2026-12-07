@@ -19,6 +19,7 @@ import 'connection/webrtc_peer.dart';
 import 'debug/loopback.dart';
 import 'debug/preview.dart';
 import 'diagnostics/crash_reports.dart';
+import 'playback/media_proxy.dart';
 import 'playback/phone_audio.dart';
 import 'playback/phone_playback.dart';
 import 'playback/phone_sound.dart';
@@ -69,6 +70,16 @@ Future<void> main(List<String> args) async {
     if (paired != null) await store.save([paired]);
     debugRelayOnly = args.contains('--relay-only');
     PhoneSound.debugSoundDevice = args.where((a) => a.startsWith('--sound-device=')).map((a) => a.substring(15)).firstOrNull;
+    // `--open-log=<file>`: the steps of each video's opening and how long each took (PlaybackOpenTrace), and with
+    // `--mpv-log` libmpv's own log between them. `--vo=<output>`: libmpv's video output, as `null` on an emulator
+    // whose GPU libmpv can't draw with.
+    final openLog = args.where((a) => a.startsWith('--open-log=')).map((a) => a.substring(11)).firstOrNull;
+    if (openLog != null) {
+      void write(String line) => File(openLog).writeAsStringSync('${DateTime.now().toIso8601String()} $line\n', mode: FileMode.append);
+      PlaybackOpenTrace.debugLog = MediaProxy.debugLog = write;
+      if (args.contains('--mpv-log')) PhonePlayback.debugPlayerLog = write;
+    }
+    debugVideoOutput = args.where((a) => a.startsWith('--vo=')).map((a) => a.substring(5)).firstOrNull;
     final soundLog = args.where((a) => a.startsWith('--sound-log=')).map((a) => a.substring(12)).firstOrNull;
     if (soundLog != null) {
       PhoneSound.debugLog = (line) => File(soundLog).writeAsStringSync('${DateTime.now().toIso8601String()} $line\n', mode: FileMode.append);
@@ -82,7 +93,7 @@ Future<void> main(List<String> args) async {
     store: store,
     settings: settings,
     background: BackgroundLink.supported ? BackgroundLink() : null,
-    createPlayback: (connection) => PhonePlayback(link: connection, audio: audio),
+    createPlayback: (connection) => PhonePlayback(link: connection, audio: audio, preparePicture: videoControllerFor, sizePicture: sizePictureFor),
     createSound: (connection, settings, background) => PhoneSound(link: connection, settings: settings, keepAwake: background?.keepAwake, audio: audio),
     connect: (target, {onPaired, onPcName}) => RemoteConnection(
       target: target,
@@ -132,7 +143,7 @@ Future<void> _runLoopback(List<String> args) async {
     store: PairedPcStore(MemorySecretStore()),
     // On Android the background service runs too, so its notification and media controls can be tried on the stand-in PC.
     background: BackgroundLink.supported ? BackgroundLink() : null,
-    createPlayback: (connection) => PhonePlayback(link: connection, audio: audio),
+    createPlayback: (connection) => PhonePlayback(link: connection, audio: audio, preparePicture: videoControllerFor, sizePicture: sizePictureFor),
     connect: (target, {onPaired, onPcName}) => RemoteConnection(
       target: target,
       identity: identity,

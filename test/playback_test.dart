@@ -34,6 +34,90 @@ void main() {
     playback.dispose();
   });
 
+  group('a player made before a video is asked for', () {
+    const film = {'type': 'stream', 'id': 'film', 'kind': 'file', 'resource': 'file/film', 'length': 10};
+
+    test('is the one the next video opens in, and another waits once that video has gone', () async {
+      final pc = link();
+      final made = <_FakePlayer>[], pictures = <Player>[];
+      final playback = PhonePlayback(link: pc, createPlayer: () => (made..add(_FakePlayer())).last, preparePicture: pictures.add);
+      playback
+        ..prepare()
+        ..prepare();
+      expect(made, hasLength(1));
+      expect(pictures, made, reason: 'its video output is made with it');
+      expect(playback.player, isNull, reason: 'it shows nothing yet');
+      expect(playback.active, isFalse);
+      pc.answer = (type, fields) async => film;
+      expect(await playback.watch('film'), isTrue);
+      expect(playback.player, same(made.single));
+      expect(pictures, hasLength(1));
+      playback.prepare();
+      expect(made, hasLength(1), reason: 'the next episode opens in the player on screen');
+      await playback.stop();
+      expect(made, hasLength(2));
+      expect(made.last.disposed, isFalse);
+      playback.dispose();
+      await pumpEventQueue();
+      expect(made.last.disposed, isTrue);
+    });
+
+    test('goes while the app is away, and is made again when it is back', () async {
+      final made = <_FakePlayer>[];
+      final playback = PhonePlayback(link: link(), createPlayer: () => (made..add(_FakePlayer())).last);
+      playback.prepare();
+      await playback.background();
+      await pumpEventQueue();
+      expect(made.single.disposed, isTrue);
+      playback.prepare();
+      expect(made, hasLength(1), reason: 'none is made in the background');
+      await playback.foreground();
+      expect(made, hasLength(2));
+      playback.dispose();
+    });
+
+    test("a video opened without one has its player's video output made with the player", () async {
+      final pc = link();
+      final pictures = <Player>[];
+      final playback = PhonePlayback(link: pc, createPlayer: () => _FakePlayer(), preparePicture: pictures.add);
+      pc.answer = (type, fields) async => film;
+      await playback.watch('film');
+      expect(pictures, [playback.player]);
+      await playback.stop();
+      await pumpEventQueue();
+      expect(playback.player, isNull, reason: 'nobody asked for a player to wait');
+      playback.dispose();
+    });
+
+    test('the picture is given its size before the file opens, when the PC says it', () async {
+      final pc = link();
+      final player = _FakePlayer();
+      final sized = <(int, int, int)>[];
+      final playback = PhonePlayback(
+        link: pc,
+        createPlayer: () => player,
+        sizePicture: (given, width, height) async => sized.add((width, height, (given as _FakePlayer).opened.length)),
+      );
+      // A player that waits has its output made at the usual size, and then at the last picture's.
+      playback.prepare();
+      expect(sized, [(1920, 1080, 0)]);
+      sized.clear();
+      pc.answer = (type, fields) async => {...film, 'width': 1888, 'height': 1080};
+      await playback.watch('film');
+      expect(sized, [(1888, 1080, 0)], reason: 'before the file opened');
+      expect(player.opened, hasLength(1));
+      // A PC that doesn't say, and a file nothing of which is here to say: the player opens as it did.
+      pc.answer = (type, fields) async => {...film, 'id': 'other'};
+      await playback.watch('other');
+      expect(sized, hasLength(1));
+      expect(player.opened, hasLength(2));
+      await playback.stop();
+      playback.prepare();
+      expect(sized.last.$1, 1888, reason: "the next player's output is made at the last picture's size");
+      playback.dispose();
+    });
+  });
+
   test('an earlier viewing stopping late leaves the next one alone', () async {
     final pc = link();
     final answers = <Completer<Map<String, dynamic>>>[];
@@ -1503,6 +1587,7 @@ class _FakePlayer extends Fake implements Player {
   @override
   Future<void> setSubtitleTrack(SubtitleTrack track) async => subtitleSet.add(track.id);
 
+  bool disposed = false;
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async => disposed = true;
 }

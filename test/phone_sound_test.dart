@@ -559,7 +559,7 @@ class _NoProxy extends MediaProxy {
   _NoProxy() : super(reader: () => null);
 
   @override
-  Future<Uri> open(StreamInfo stream) async => Uri.parse('http://127.0.0.1:1/v/sound/index.m3u8');
+  Future<Uri> open(StreamInfo stream, {bool fromStart = false}) async => Uri.parse('http://127.0.0.1:1/v/sound/index.m3u8');
 
   @override
   void close(Uri address) {}

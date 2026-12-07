@@ -7,10 +7,14 @@ import 'dart:typed_data';
 
 import '../connection/media_channel.dart';
 import '../protocol/library.dart';
+import 'file_index.dart';
 
 /// Serves the video the phone is watching to its player on `http://127.0.0.1:<port>/`, reading the bytes from the PC
 /// over the media channel. The player asks for byte ranges as it would of any web server; the proxy keeps a few reads
 /// ahead in flight so the link stays busy.
+///
+/// A file is read in blocks that are kept for a while, its start and its index ahead of the player, so that opening
+/// it takes as few round trips to the PC as it can (see "A file's blocks" below).
 ///
 /// A conversion's pieces are read whole, the ones after the piece the player asked for ahead of it ([readAhead]): the
 /// player asks for one piece at a time, and away from home every question takes a round trip that can last a second,
@@ -30,6 +34,11 @@ class MediaProxy {
     this.beforeRead,
     this.pieceBudget = 32 << 20,
     this.readAhead = 4,
+    this.blockSize = 65536,
+    this.startAhead = 2,
+    this.headBytes = 1 << 20,
+    this.fileBudget = 24 << 20,
+    this.leftBehind = const Duration(milliseconds: 400),
   });
 
   final MediaReader? Function() reader;
@@ -65,8 +74,28 @@ class MediaProxy {
   /// How many pieces of a conversion past the one the player asked for last are read ahead of it; 0 reads none.
   final int readAhead;
 
+  /// A file is read in blocks of this many bytes at most (no longer than a read), which are kept as they are read.
+  final int blockSize;
+
+  /// How many blocks a request for a file has in flight at first; one more for each block the player takes.
+  final int startAhead;
+
+  /// How much of a file's start is read when it opens, before the player asks; 0 reads nothing ahead of the player,
+  /// the file's index included.
+  final int headBytes;
+
+  /// How many bytes of files' blocks are kept, most recent first.
+  final int fileBudget;
+
+  /// How long the reads a request for a file left behind go on for before they are let go.
+  final Duration leftBehind;
+
   HttpServer? _server;
   final Map<String, StreamInfo> _streams = {};
+
+  // What is here of each file the player reads, by address token.
+  final Map<String, _FileStore> _files = {};
+  int _fileBytes = 0;
 
   // Whole pieces by resource (`stream/<id>/<piece>`), the least recently used first; and the ones being read whole.
   final LinkedHashMap<String, Uint8List> _pieces = LinkedHashMap();
@@ -90,6 +119,9 @@ class MediaProxy {
   /// Bytes the proxy has handed to the player, and when, for the link's measured speed.
   int servedBytes = 0;
 
+  /// Debug builds: each of the player's requests for a file, when its first bytes went to the player and how it ended.
+  static void Function(String line)? debugLog;
+
   Future<void> start() async {
     if (_server != null) return;
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -97,11 +129,21 @@ class MediaProxy {
     server.listen(_handle, onError: (_) {});
   }
 
-  /// The address the player opens for [stream].
-  Future<Uri> open(StreamInfo stream) async {
+  /// The address the player opens for [stream]. [fromStart]: the video starts at its beginning, so what follows the
+  /// file's header is what plays first, and four times as much of the file's start is read ahead of the player.
+  Future<Uri> open(StreamInfo stream, {bool fromStart = false}) async {
     await start();
     final token = List.generate(16, (_) => _random.nextInt(16).toRadixString(16)).join();
     _streams[token] = stream;
+    // A file's start is on its way before the player asks for it: the player is still being set up.
+    if (!stream.hls && stream.resource != null && headBytes > 0 && stream.length > 0 && reader() != null) {
+      final store = _fileStore(token, stream);
+      // Its first blocks only: the rest follows once the first one is here and has said where the index is
+      // ([_readIndex]). The PC answers in the order it was asked, and the index is what the player needs next.
+      store.head = headBytes * (fromStart ? 4 : 1);
+      store.jumps = !fromStart;
+      _readAhead(store, 0, min(1, (min(store.head, stream.length) - 1) ~/ store.block), kept: true, rampUp: true);
+    }
     final base = 'http://127.0.0.1:${_server!.port}/v/$token';
     return Uri.parse(stream.hls ? '$base/index.m3u8' : '$base/video${_safeExtension(stream.extension)}');
   }
@@ -112,6 +154,8 @@ class MediaProxy {
     if (parts.length >= 2) {
       _gone.remove(parts[1]);
       _startsAt.remove(parts[1]);
+      final file = _files.remove(parts[1]);
+      if (file != null) _closeFile(file);
     }
     final stream = parts.length >= 2 ? _streams.remove(parts[1]) : null;
     if (stream == null || !stream.hls || _streams.values.any((other) => other.streamId == stream.streamId)) return;
@@ -407,6 +451,10 @@ class MediaProxy {
   }
 
   Future<void> dispose() async {
+    for (final file in _files.values.toList()) {
+      _closeFile(file);
+    }
+    _files.clear();
     _streams.clear();
     _pieces.clear();
     _gone.clear();
@@ -513,12 +561,16 @@ class MediaProxy {
         await Future<void>.delayed(const Duration(milliseconds: 400));
         continue;
       }
+      final clock = debugLog == null ? null : (Stopwatch()..start());
       await beforeRead?.call();
       if (!wanted()) throw const MediaReadException('closed', 'The connection to the PC closed.');
+      final held = clock?.elapsedMilliseconds;
       final read = current.read(resource, offset, count, onLink: onLink);
       live.add(read);
       try {
-        return await read.future;
+        final reply = await read.future;
+        if (clock != null) debugLog?.call('proxy read $count at $offset: held $held ms, here after ${clock.elapsedMilliseconds} ms');
+        return reply;
       } on MediaReadException catch (e) {
         if (!wanted()) rethrow;
         if (e.busy && busyTries++ < 150) {
@@ -670,21 +722,178 @@ class MediaProxy {
     }
   }
 
-  /// Answers a request for the range it asks for of [resource], a file [length] bytes long.
-  Future<void> _serve(HttpRequest request, StreamInfo stream, String resource, int length, ContentType type, {String? token}) async {
-    final response = request.response;
-    // Until the body starts, the response says when the player hangs up; then its connection does (below). Detaching
-    // the connection completes the response, which then says nothing more.
-    var open = true, detached = false;
-    unawaited(response.done.then((_) => open = open && detached, onError: (_) => open = open && detached));
-    bool wanted() => open;
-    final live = <MediaRead>{};
-    void lost() {
-      if (token != null && _streams[token] == stream) _gone.add(token);
-      onLost?.call(stream);
-    }
+  // ---- A file's blocks ----
+  //
+  // A file is read in blocks of [_block] bytes, and the blocks read are kept for a while ([fileBudget] of them, the
+  // least recently used going first). A player doesn't read a file from start to end when it opens it: it reads the
+  // start, jumps to the index (at the end of many files), comes back, jumps to where the video starts, and media_kit
+  // has it go back once more when its picture is ready. Each jump is a new request here. Before, each one started
+  // reading from nothing, behind everything the last one had asked the PC for, which the PC had already queued to
+  // send: half a second a jump on a home network, four or five jumps a video. Now:
+  //
+  // - What was read stays, so going back costs nothing.
+  // - The start of the file is read as soon as the PC has said what to play ([open]), while the player is still being
+  //   set up; and as soon as that start says where the index is ([indexPlace]), so is the index.
+  // - A request starts with [startAhead] blocks in flight and gets one more for each block the player takes, up to
+  //   what [_ahead] reads of [_chunk] hold: a request the player leaves after its first bytes leaves little behind on
+  //   the link for the next one to wait behind.
 
+  int get _block => min(blockSize, min(chunk, linkChunk));
+  int get _chunkBlocks => max(1, _chunk ~/ _block);
+  int get _mostAhead => max(startAhead, _ahead * _chunkBlocks);
+
+  _FileStore _fileStore(String token, StreamInfo stream) => _files[token] ??= _FileStore(stream, stream.resource!, stream.length, _block);
+
+  // Reads [count] blocks from block [first] in one read, for whoever waits for any of them.
+  _BlockRead _readBlocks(_FileStore store, int first, int count, {bool kept = false}) {
+    final read = _BlockRead(first, count, kept: kept);
+    for (var index = first; index < first + count; index++) {
+      store.reading[index] = read;
+    }
+    final size = store.block, offset = first * size;
+    unawaited(() async {
+      var ok = false;
+      try {
+        final reply = await _read(store.resource, offset, min(count * size, store.length - offset), () => !read.dropped && !store.closed, read.live, () => read.lost = true);
+        final bytes = reply.bytes;
+        for (var at = 0; at < bytes.length; at += size) {
+          final end = min(bytes.length, at + size);
+          // A short block that isn't the file's last one: the reply was cut short, and the rest is read again.
+          if (end - at < size && offset + end < store.length) break;
+          _keepBlock(store, first + at ~/ size, Uint8List.sublistView(bytes, at, end));
+        }
+        ok = true;
+      } catch (_) {
+        // The link closed, the PC no longer has the file, or nobody waits for it any more.
+      } finally {
+        for (var index = first; index < first + count; index++) {
+          if (identical(store.reading[index], read)) store.reading.remove(index);
+        }
+        // The start or the index couldn't be read: nothing says how large the picture is.
+        if (!ok && kept && !store.picture.isCompleted) store.picture.complete(null);
+        read.done.complete(ok);
+      }
+    }());
+    return read;
+  }
+
+  void _keepBlock(_FileStore store, int index, Uint8List bytes) {
+    if (store.closed) return;
+    final was = store.blocks.remove(index);
+    if (was != null) _fileBytes -= was.length;
+    store.blocks[index] = bytes;
+    _fileBytes += bytes.length;
+    // The least recently used go; another file's first, which a player is about to leave or has left.
+    while (_fileBytes > fileBudget) {
+      final from = _files.values.firstWhere((other) => !identical(other, store) && other.blocks.isNotEmpty, orElse: () => store);
+      if (from.blocks.length <= 1 && identical(from, store)) break;
+      _fileBytes -= from.blocks.remove(from.blocks.keys.first)!.length;
+    }
+    if (index == 0 && !store.sniffed) _readIndex(store, bytes);
+    if (store.pictureAt != null) _readPicture(store);
+  }
+
+  // Reads blocks [first] to [last] ahead of anyone asking, in reads of up to a [_chunk]. [rampUp]: the first ones
+  // short, so the first bytes are here soonest. [whole]: only what makes a whole read, unless block [first] itself is
+  // missing or [last] is where it ends: a request that moves on a block at a time asks in whole reads, as few of them
+  // as hold what it has in flight.
+  void _readAhead(_FileStore store, int first, int last, {Set<_BlockRead>? mine, bool kept = false, bool rampUp = false, bool whole = false, int? end}) {
+    var index = first, most = rampUp ? 1 : _chunkBlocks;
+    bool missing(int block) => !store.blocks.containsKey(block) && !store.reading.containsKey(block);
+    if (whole && !missing(first) && last < (end ?? store.count - 1)) {
+      var from = first;
+      while (from <= last && !missing(from)) {
+        from++;
+      }
+      if (last - from + 1 < _chunkBlocks) return;
+    }
+    while (index <= last && index < store.count) {
+      if (store.blocks.containsKey(index) || store.reading.containsKey(index)) {
+        index++;
+        continue;
+      }
+      var count = 1;
+      while (count < most && index + count <= last && index + count < store.count && !store.blocks.containsKey(index + count) && !store.reading.containsKey(index + count)) {
+        count++;
+      }
+      final read = _readBlocks(store, index, count, kept: kept);
+      mine?.add(read);
+      index += count;
+      if (most < _chunkBlocks) most *= 2;
+    }
+  }
+
+  // The start of a file is here: where its index is, when that isn't at the start, is read next; and the start, or
+  // the index of an MP4, says how large the picture is.
+  void _readIndex(_FileStore store, Uint8List head) {
+    store.sniffed = true;
+    final place = headBytes <= 0 || reader() == null ? null : indexPlace(head, store.length);
+    final size = matroskaPictureSize(head) ?? mp4PictureSize(head);
+    if (size == null && place != null && place.mp4) {
+      store.pictureAt = place.offset;
+    } else if (!store.picture.isCompleted) {
+      store.picture.complete(size);
+    }
+    if (place != null) {
+      store.indexAt = place.offset;
+      debugLog?.call('proxy index at ${place.offset}, ${place.length} bytes read ahead');
+      _readAhead(store, place.offset ~/ store.block, (place.offset + place.length - 1) ~/ store.block, kept: true, rampUp: true);
+    }
+    if (store.head > 0 && reader() != null) _readAhead(store, 0, (min(store.head, store.length) - 1) ~/ store.block, kept: true);
+  }
+
+  // The start of an MP4's index is here: its first track's header says how large the picture is.
+  void _readPicture(_FileStore store) {
+    final at = store.pictureAt;
+    if (at == null || store.picture.isCompleted) return;
+    final index = at ~/ store.block, from = at - index * store.block;
+    final first = store.blocks[index], second = store.blocks[index + 1];
+    if (first == null) return;
+    // The header is in the index's first few kilobytes: with those split over two blocks, the second one as well.
+    if (second == null && first.length - from < 8192 && index + 1 < store.count) return;
+    final bytes = BytesBuilder()..add(Uint8List.sublistView(first, from < first.length ? from : first.length));
+    if (second != null) bytes.add(second);
+    store.pictureAt = null;
+    store.picture.complete(mp4PictureSize(bytes.takeBytes()));
+  }
+
+  /// The player shows the video at [address]: it has gone where the video starts, and reads on from there.
+  void playing(Uri address) {
+    final parts = address.pathSegments;
+    if (parts.length >= 2) _files[parts[1]]?.jumps = false;
+  }
+
+  /// The size of the picture of the file the player opens at [address], as the file's own header says, once enough of
+  /// the file is here to say; null when it doesn't say (see [matroskaPictureSize], [mp4PictureSize]), when the proxy
+  /// reads nothing ahead of the player, or after [within].
+  Future<(int, int)?> pictureSize(Uri address, {Duration within = const Duration(milliseconds: 1500)}) {
+    final parts = address.pathSegments;
+    final store = parts.length >= 2 ? _files[parts[1]] : null;
+    if (store == null) return Future.value();
+    return store.picture.future.timeout(within, onTimeout: () => null);
+  }
+
+  void _closeFile(_FileStore store) {
+    store.closed = true;
+    if (!store.picture.isCompleted) store.picture.complete(null);
+    for (final bytes in store.blocks.values) {
+      _fileBytes -= bytes.length;
+    }
+    store.blocks.clear();
+    for (final read in store.reading.values.toSet()) {
+      read.dropped = true;
+      for (final live in read.live.toList()) {
+        live.cancel();
+      }
+    }
+  }
+
+  /// Answers a request for the range it asks for of [resource], a file [length] bytes long.
+  Future<void> _serve(HttpRequest request, StreamInfo stream, String resource, int length, ContentType type, {required String token}) async {
+    final response = request.response;
     final range = request.headers.value(HttpHeaders.rangeHeader);
+    final log = debugLog, clock = Stopwatch()..start();
+    log?.call('proxy ${request.method} ${range ?? 'whole'}');
     var start = 0;
     int? end;
     final match = range == null ? null : RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(range.trim());
@@ -729,56 +938,153 @@ class MediaProxy {
     response.persistentConnection = false;
     final Socket socket;
     try {
-      detached = true;
       socket = await response.detachSocket();
     } catch (_) {
-      for (final read in live.toList()) {
-        read.cancel();
-      }
       return;
     }
-    socket.listen((_) {}, onDone: () => open = false, onError: (Object _) => open = false, cancelOnError: true);
-    // Reads in order, a few ahead; each is written once the ones before it are.
-    final pending = <Future<MediaReply>>[];
-    var next = start;
-    void fill() {
-      while (pending.length < _ahead && next <= last && open) {
-        final size = min(_chunk, last - next + 1);
-        final at = next;
-        final read = _read(resource, at, size, wanted, live, lost);
-        read.ignore();
-        pending.add(read);
-        next += size;
-      }
+    var open = true;
+    final left = Completer<bool>();
+    void hungUp() {
+      open = false;
+      if (!left.isCompleted) left.complete(false);
     }
 
-    var written = 0;
+    socket.listen((_) {}, onDone: hungUp, onError: (Object _) => hungUp(), cancelOnError: true);
+    final store = _fileStore(token, stream), size = store.block;
+    // The player has gone to where the video starts: past the file's start, and not to its index.
+    if (store.jumps && start >= store.head && (store.indexAt == null || start < store.indexAt!)) store.jumps = false;
+    // The reads this request asked for, which go with it unless another request waits for them too.
+    final mine = <_BlockRead>{};
+    var ahead = startAhead, position = start, written = 0, missed = 0;
     try {
-      fill();
-      while (pending.isNotEmpty && open) {
-        final reply = await pending.removeAt(0);
-        var bytes = reply.bytes;
-        if (bytes.isEmpty) break;
-        if (written + bytes.length > count) bytes = Uint8List.sublistView(bytes, 0, count - written);
-        socket.add(bytes);
-        written += bytes.length;
-        servedBytes += bytes.length;
-        fill();
-        await socket.flush();
+      while (position <= last && open && !store.closed) {
+        final index = position ~/ size;
+        // Until the player has gone there (or shows the video: [playing]) it is about to leave what it reads now, and
+        // what is in flight behind it then is in the way of what it asks for next: a quarter as much.
+        final most = store.jumps ? min(_mostAhead, max(startAhead, _mostAhead ~/ 4)) : _mostAhead;
+        if (ahead > most) ahead = most;
+        _readAhead(store, index, min(last ~/ size, index + ahead - 1), mine: mine, whole: true, end: last ~/ size);
+        final block = store.take(index);
+        if (block != null) {
+          final from = position - index * size, to = min(block.length, last + 1 - index * size);
+          // The file is shorter than the PC said.
+          if (to <= from) break;
+          if (written == 0) log?.call('proxy first ${to - from} bytes of $start after ${clock.elapsedMilliseconds} ms');
+          socket.add(Uint8List.sublistView(block, from, to));
+          written += to - from;
+          servedBytes += to - from;
+          position += to - from;
+          missed = 0;
+          if (ahead < most) ahead++;
+          // A request that runs for a whole film keeps only the reads still on their way.
+          if (mine.length > 64) mine.removeWhere((read) => read.done.isCompleted);
+          await socket.flush();
+          continue;
+        }
+        final read = store.reading[index];
+        // Read, and gone again before it was taken: read once more, a few times at most.
+        if (read == null) {
+          if (++missed > 3) break;
+          continue;
+        }
+        read.waiting++;
+        final bool ok;
+        try {
+          ok = await Future.any([read.done.future, left.future]);
+        } finally {
+          read.waiting--;
+        }
+        if (!open) break;
+        if (!ok) {
+          // The PC no longer has the file, or the link stayed down: whoever plays asks for the stream again. Either
+          // way the response ends short, and the player asks again.
+          if (read.lost) {
+            if (_streams[token] == stream) _gone.add(token);
+            onLost?.call(stream);
+          }
+          break;
+        }
       }
     } catch (_) {
-      // The player went away, or the PC couldn't send: end the response; the player asks again.
+      // The player went away.
     } finally {
       open = false;
-      for (final read in live.toList()) {
-        read.cancel();
+      // What it still had on its way is let go a moment later, unless another request waits for it by then: the PC has
+      // sent most of it already, and a player that leaves to read the index comes back for exactly this.
+      final behind = mine.where((read) => !read.done.isCompleted && !read.kept).toList();
+      if (behind.isNotEmpty) {
+        Timer(leftBehind, () {
+          for (final read in behind) {
+            if (read.done.isCompleted || read.waiting > 0) continue;
+            read.dropped = true;
+            for (final live in read.live.toList()) {
+              live.cancel();
+            }
+          }
+        });
       }
+      log?.call('proxy end of $start: $written bytes in ${clock.elapsedMilliseconds} ms, ${behind.length} reads left behind');
       try {
         await socket.close();
       } catch (_) {}
       socket.destroy();
     }
   }
+}
+
+// What is here of a file the player reads, in blocks of [block] bytes (see [MediaProxy._serve]).
+class _FileStore {
+  _FileStore(this.stream, this.resource, this.length, this.block);
+  final StreamInfo stream;
+  final String resource;
+  final int length, block;
+
+  // How many blocks the file is.
+  int get count => (length + block - 1) ~/ block;
+
+  // The blocks here, the least recently used first; and the reads on their way, by each block they hold.
+  final LinkedHashMap<int, Uint8List> blocks = LinkedHashMap();
+  final Map<int, _BlockRead> reading = {};
+
+  // The address was closed; and the start of the file has been looked at for where its index is.
+  bool closed = false, sniffed = false;
+
+  // How much of the file's start is read ahead of the player, once its first block is here.
+  int head = 0;
+
+  // The video starts somewhere past its beginning, and the player hasn't gone there yet; and where the file's index
+  // is, when that is past the video.
+  bool jumps = false;
+  int? indexAt;
+
+  // How large the file's picture is, once its header has said (null: it doesn't); and where an MP4's index starts,
+  // while that is what will say.
+  final Completer<(int, int)?> picture = Completer();
+  int? pictureAt;
+
+  Uint8List? take(int index) {
+    final bytes = blocks.remove(index);
+    if (bytes != null) blocks[index] = bytes;
+    return bytes;
+  }
+}
+
+// A read of [count] blocks of a file from block [first].
+class _BlockRead {
+  _BlockRead(this.first, this.count, {required this.kept});
+  final int first, count;
+
+  // Read ahead of the player for the file itself (its start, its index): it goes on whatever the player asks for.
+  final bool kept;
+
+  // How many requests wait for it; nobody needs it any more; and it failed because the PC no longer has the file, or
+  // the link stayed down.
+  int waiting = 0;
+  bool dropped = false, lost = false;
+  final Set<MediaRead> live = {};
+
+  // Whether its blocks are here.
+  final Completer<bool> done = Completer();
 }
 
 // A piece of a conversion being read whole (see [MediaProxy._pump]).
