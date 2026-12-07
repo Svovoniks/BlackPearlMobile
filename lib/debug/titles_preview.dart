@@ -11,17 +11,23 @@ import 'preview.dart';
 
 /// A stand-in PC for Acquire and Add titles (`--preview=missing`, `--preview=add-title`, and the tests): a show with
 /// two episodes on disk, a missing one and an upcoming one, a plugin that lists two titles and then releases, and a
-/// metadata provider that finds a show already in the library, a new show and a film.
+/// metadata provider that finds a show already in the library, a new show and a film. With [versions] (`--preview=versions`),
+/// the show's episodes are on the PC in two releases.
 class TitlesStandIn {
-  TitlesStandIn({this.delay = const Duration(milliseconds: 400)});
+  TitlesStandIn({this.delay = const Duration(milliseconds: 400), this.versions = false});
 
   /// How long each answer takes, as a PC running a plugin would.
   final Duration delay;
+  final bool versions;
   final List<(String, Map<String, dynamic>)> asked = [];
   bool added = false;
 
+  /// The release the show's seasons list, as the PC last said or was told.
+  String chosen = '1080p WEB';
+  static const releases = ['1080p WEB', '720p HDTV'];
+
   late final FakeRemoteLink link = FakeRemoteLink(pcName: 'Living room PC', status: const LinkStatus(LinkPhase.connected, path: NetworkPath.home))
-    ..offered = const {'library', 'watch', 'mark-watched', 'missing', 'acquire', 'add-title'}
+    ..offered = {'library', 'watch', 'mark-watched', 'missing', 'acquire', 'add-title', if (versions) 'versions'}
     ..answer = answer;
 
   static const show = LibraryEntry(id: 'harbor-1', title: 'Harbor Lights', caption: 'Show · 2023', level: 'series', kind: 'Show', year: 2023);
@@ -60,6 +66,11 @@ class TitlesStandIn {
                   {'id': 'quiet', 'title': 'The Long Quiet', 'caption': 'Movie · 2024 · Missing', 'level': 'movie', 'kind': 'Movie', 'year': 2024, 'placeholder': true, 'airDate': '2024-03-01'},
               ];
         return {'type': 'page', 'total': entries.length, 'page': 0, 'pageSize': 40, 'location': 'Harbor Lights', 'entries': entries};
+      case 'versions' when versions:
+        return {'type': 'versions', 'versions': releases, 'chosen': chosen};
+      case 'choose-version' when versions && releases.contains(fields['version']):
+        chosen = fields['version'] as String;
+        return {'type': 'done'};
       case 'acquire-options':
         final movie = fields['level'] == 'movie';
         return {
@@ -165,10 +176,11 @@ class TitlesStandIn {
   }
 }
 
-/// `--preview=missing`: a season with a missing and an upcoming episode; `--preview=add-title`: Search, on Add titles.
+/// `--preview=missing`: a season with a missing and an upcoming episode; `--preview=versions`: the same season, whose
+/// episodes the PC has in two releases; `--preview=add-title`: Search, on Add titles.
 Widget titlesPreview(String screen) {
-  final standIn = TitlesStandIn();
+  final standIn = TitlesStandIn(versions: screen == 'versions');
   final actions = LibraryActions(watchHere: (entry, {bool fromStart = false, queue}) async {}, playOnPc: (entry, {bool fromStart = false, queue}) async => null);
-  if (screen == 'missing') return ShowScreen(link: standIn.link, show: TitlesStandIn.show, season: TitlesStandIn.season, actions: actions);
+  if (screen == 'missing' || screen == 'versions') return ShowScreen(link: standIn.link, show: TitlesStandIn.show, season: TitlesStandIn.season, actions: actions);
   return Scaffold(body: SearchScreen(link: standIn.link, actions: actions));
 }

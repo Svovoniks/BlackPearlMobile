@@ -1160,7 +1160,7 @@ class RemoteConnection extends RemoteLink {
       // Answers to the phone's requests, by their type (PHONE-REMOTE.md). A type missing here is never answered: the
       // request waits out its timeout as if the PC hadn't replied.
       case 'page' || 'stream' || 'done' || 'queues' || 'listen' || 'clock' || 'acquire-options' || 'acquire-results' || 'acquire-done' ||
-              'title-results' || 'title-details' || 'title-added'
+              'title-results' || 'title-details' || 'title-added' || 'versions'
           when message['request'] is num:
         _requests.remove((message['request'] as num).toInt())?.complete(message);
       case 'error' when message['request'] is num && _requests.containsKey((message['request'] as num).toInt()):
