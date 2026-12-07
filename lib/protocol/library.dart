@@ -316,6 +316,8 @@ class StreamInfo {
     this.audioTrack,
     this.sourceSubtitles,
     this.subtitleTrack,
+    this.pictureWidth = 0,
+    this.pictureHeight = 0,
   });
 
   final String id;
@@ -337,6 +339,9 @@ class StreamInfo {
   /// Where to start.
   final int positionMs;
   final int durationMs;
+
+  /// The size of the picture as the player will show it, from PCs that say (`width`, `height`); 0 otherwise.
+  final int pictureWidth, pictureHeight;
 
   /// A conversion in pieces (true), or the file itself.
   final bool hls;
@@ -377,6 +382,8 @@ class StreamInfo {
       title: text('title') ?? 'Video',
       detail: text('detail'),
       positionMs: number('positionMs').clamp(0, 1 << 50),
+      pictureWidth: number('width').clamp(0, 16384),
+      pictureHeight: number('height').clamp(0, 16384),
       durationMs: number('durationMs').clamp(0, 1 << 50),
       hls: hls,
       resource: text('resource'),

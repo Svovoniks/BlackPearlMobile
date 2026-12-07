@@ -7,6 +7,10 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+// The Android video output's surface and lock, to size it before a file opens ([sizePictureFor]). Written against
+// media_kit_video 2.0.1: on an upgrade, check `wid`, `rect`, `lock` and its channel's `VideoOutputManager.SetSurfaceSize`.
+// ignore: implementation_imports
+import 'package:media_kit_video/src/video_controller/android_video_controller/real.dart' show AndroidVideoController;
 
 import '../playback/phone_playback.dart';
 import '../playback/picture_in_picture.dart';
@@ -20,7 +24,44 @@ enum PlayerExit { minimize, close }
 
 /// One controller per player: the player screen and the small window show the same picture.
 final Expando<VideoController> _controllers = Expando('video controllers');
-VideoController? videoControllerFor(Player player) => debugNoPicture ? null : _controllers[player] ??= VideoController(player);
+VideoController? videoControllerFor(Player player) =>
+    debugNoPicture ? null : _controllers[player] ??= VideoController(player, configuration: VideoControllerConfiguration(vo: debugVideoOutput));
+
+/// Gives [player]'s video output the size of the picture it is about to show, before libmpv opens the file. media_kit
+/// sizes the output (an Android surface) itself once libmpv has shown a first picture and so knows the size; libmpv
+/// then starts the output and decodes that picture again. Asked for the same size ahead of that, through media_kit's
+/// own channel, the output is there when the file opens, and media_kit finds nothing to change. A size that turns out
+/// wrong costs what it cost before: media_kit sizes it again.
+Future<void> sizePictureFor(Player player, int width, int height) async {
+  final controller = videoControllerFor(player);
+  if (controller == null || width <= 0 || height <= 0) return;
+  final output = await controller.platform.future;
+  if (output is! AndroidVideoController) return;
+  final rect = output.rect.value;
+  if (rect != null && rect.width.toInt() == width && rect.height.toInt() == height) return;
+  final handle = await player.handle;
+  final ready = Completer<void>();
+  void listener() {
+    if (!ready.isCompleted) ready.complete();
+  }
+
+  output.wid.addListener(listener);
+  try {
+    await _videoOutputs.invokeMethod<void>('VideoOutputManager.SetSurfaceSize', {'handle': handle.toString(), 'width': width.toString(), 'height': height.toString()});
+    // The surface comes back through media_kit's channel, and media_kit hands it to libmpv under its lock.
+    await ready.future.timeout(const Duration(seconds: 1), onTimeout: () {});
+    await output.lock.synchronized(() {});
+  } finally {
+    output.wid.removeListener(listener);
+  }
+}
+
+// media_kit_video's own channel to its Android side (AndroidVideoController).
+const MethodChannel _videoOutputs = MethodChannel('com.alexmercerind/media_kit_video');
+
+/// Debug builds: libmpv's video output in place of media_kit's own (`--vo=null`, for an emulator whose GPU libmpv can't
+/// draw with: the player then opens and plays without a picture).
+String? debugVideoOutput;
 
 /// Tests: players get no video output (media_kit's needs a real libmpv), and show as still opening.
 @visibleForTesting

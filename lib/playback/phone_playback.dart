@@ -83,11 +83,25 @@ class UpNextOffer {
 class PhonePlayback extends ChangeNotifier implements AudioUser {
   /// [shuffleOrder]: for tests, an order with a seeded random. [loadSubtitle]: for tests, in place of reading subtitles
   /// from the PC into libmpv.
-  PhonePlayback({required this.link, MediaProxy? proxy, Player Function()? createPlayer, this.awayQuality = '720p', ShuffleOrder? shuffleOrder, SubtitleLoader? loadSubtitle, this.audio})
-    : _createPlayer = createPlayer ?? _defaultPlayer,
+  ///
+  /// [preparePicture] and [sizePicture]: the player's video output, which the screens own (player_host.dart): made
+  /// for a player as soon as there is one, and given the picture's size before a file opens. [beforeOpen]: for tests,
+  /// in place of what is set on libmpv before a file opens.
+  PhonePlayback({
+    required this.link,
+    MediaProxy? proxy,
+    Player Function()? createPlayer,
+    this.awayQuality = '720p',
+    ShuffleOrder? shuffleOrder,
+    SubtitleLoader? loadSubtitle,
+    this.audio,
+    this.preparePicture,
+    this.sizePicture,
+    @visibleForTesting Future<void> Function(Player player, {required bool exact})? beforeOpen,
+  }) : _createPlayer = createPlayer ?? _defaultPlayer,
       _loadSubtitleWith = loadSubtitle,
       // Tests' players are no libmpv to set options on.
-      _beforeOpen = createPlayer == null ? _keepHardwareCodecs : _nothingBeforeOpen,
+      _beforeOpen = beforeOpen ?? (createPlayer == null ? _setBeforeOpen : _nothingBeforeOpen),
       _shuffleOrder = shuffleOrder ?? ShuffleOrder() {
     // While the phone waits for an answer, new reads hold back for up to 4 seconds; the player plays from its cache.
     this.proxy = proxy ?? MediaProxy(reader: () => link.media, onLost: _streamLost, beforeRead: () => link.answered(const Duration(seconds: 4)));
@@ -101,8 +115,12 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   final PhoneAudio? audio;
 
   final SubtitleLoader? _loadSubtitleWith;
-  final Future<void> Function(Player player) _beforeOpen;
-  static Future<void> _nothingBeforeOpen(Player player) async {}
+  final Future<void> Function(Player player, {required bool exact}) _beforeOpen;
+  static Future<void> _nothingBeforeOpen(Player player, {required bool exact}) async {}
+
+  /// Makes [player]'s video output; and gives it the size of the picture it is about to show.
+  final void Function(Player player)? preparePicture;
+  final Future<void> Function(Player player, int width, int height)? sizePicture;
   late final MediaProxy proxy;
   final Player Function() _createPlayer;
 
@@ -115,8 +133,15 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   /// How long the up-next countdown runs, as on the PC.
   static const upNextLength = Duration(seconds: 15);
 
+  /// Debug builds: libmpv's log, a line at a time.
+  static void Function(String line)? debugPlayerLog;
+
   static Player _defaultPlayer() {
-    final player = Player(configuration: const PlayerConfiguration(bufferSize: 96 * 1024 * 1024, title: 'BlackPearl'));
+    final log = debugPlayerLog;
+    final player = Player(
+      configuration: PlayerConfiguration(bufferSize: 96 * 1024 * 1024, title: 'BlackPearl', logLevel: log == null ? MPVLogLevel.error : MPVLogLevel.v),
+    );
+    if (log != null) player.stream.log.listen((line) => log('mpv ${line.prefix}: ${line.text.trimRight()}'));
     final native = player.platform;
     if (native is NativePlayer) {
       // The link can stall for a while when the phone changes networks; mpv waits for the proxy instead of giving up.
@@ -216,6 +241,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
           : 'video',
       network: _network,
     );
+    trace.stage('ask');
     if (replacing) {
       audio ??= await _playingAudioIndex();
       final chosen = _chosenSubtitle;
@@ -303,6 +329,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
       }
       return false;
     }
+    trace.stage('open');
     // Another conversion of a video that plays on the screen (another quality, audio track or subtitles): the old stream
     // plays on until the new one can show a picture where the old one is, then the new one opens there (_switchPoint).
     Uri? readAhead;
@@ -351,9 +378,35 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _tracksApplied = false;
     _defaultSubtitle = null;
     final player = _player ??= _newPlayer();
-    final address = _address = readAhead ?? await proxy.open(info);
+    final address = _address = readAhead ?? await proxy.open(info, fromStart: start <= 0);
     // The pieces libmpv reads first are on their way before it asks for them.
     if (info.hls) proxy.startingAt(address, start);
+    // A player that shows nothing yet has its video output at the picture's size before libmpv opens the file, when
+    // the PC says the size: media_kit otherwise makes the output once libmpv has shown a first picture, and has libmpv
+    // go back and decode that picture again. Not under a video on screen (the last episode's picture, the old stream
+    // of a quality change): making the output takes the picture away and seeks what plays, and media_kit sizes it
+    // for those once the new stream shows, behind the held picture, as before.
+    if (!hadPlayer) {
+      // What [prepare] started for a player made ahead ends first: an output handed to libmpv while the file opens
+      // has media_kit seek to where the player says it is, which is 0:00 until the file has opened.
+      var sizing = (_pictureSizing ?? Future<void>.value()).catchError((Object _) {});
+      _pictureSizing = null;
+      final sizePicture = this.sizePicture;
+      if (sizePicture != null && info.pictureWidth > 0 && info.pictureHeight > 0) {
+        final (width, height) = _lastPicture = (info.pictureWidth, info.pictureHeight);
+        trace.stage('size');
+        sizing = sizing.then((_) => sizePicture(player, width, height));
+      }
+      await sizing.timeout(const Duration(seconds: 3)).catchError((Object _) {});
+      // Stopped, or replaced by another video, while the output was made: this file isn't opened, and whatever
+      // replaced it goes on from a player that shows nothing.
+      if (attempt != _opening || !identical(player, _player)) {
+        if (identical(_stream, info)) _stream = null;
+        if (_address == address) _address = null;
+        proxy.close(address);
+        return false;
+      }
+    }
     _tracks = const Tracks();
     // libmpv drops the subtitle files added to the stream it opened before.
     _subtitleFiles.clear();
@@ -363,8 +416,18 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     // a quality change or a recovery. (A stalled one was playing until its data ran out, unless it was paused before.)
     final play = !replacing || (stalledAt != null ? playedBeforeStall : player.state.playing);
     // The trace ends when the new stream first says where it is: libmpv has the file and shows it.
-    if (identical(_openTrace, trace)) _awaitingPicture = true;
-    await _beforeOpen(player);
+    if (identical(_openTrace, trace)) {
+      _awaitingPicture = _awaitingTracks = true;
+      _servedBefore = proxy.servedBytes;
+    }
+    // Another video starts at the keyframe before where it was left, a few seconds earlier at most: to start at
+    // the exact picture libmpv decodes every picture from that keyframe on before it shows one. Another stream of the
+    // video on screen starts exactly where the old one is.
+    _exactSeeks = replacing || start <= 0;
+    _startedFrom = null;
+    _exactTimer?.cancel();
+    _exactTimer = _exactSeeks ? null : Timer(const Duration(seconds: 5), () => _restoreExactSeeks(player));
+    await _beforeOpen(player, exact: _exactSeeks);
     // The picture on screen stays until the new stream shows its own, rather than going black while it opens.
     if (replacing && stalledAt == null && !_recovering && play && !_inBackground) await _holdPicture(player);
     try {
@@ -373,6 +436,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
       _dropHeldPicture();
       rethrow;
     }
+    if (identical(_openTrace, trace)) trace.stage('load');
     _switching = false;
     // Opened paused (another stream of a paused video, or in the background), it may not say where it is until it plays,
     // so that opening isn't timed rather than timed out.
@@ -399,10 +463,47 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   }
 
   Player _newPlayer() {
-    final player = _createPlayer();
+    final spare = _spare;
+    _spare = null;
+    final player = spare ?? _createPlayer();
+    if (spare == null) preparePicture?.call(player);
     _listen(player);
     return player;
   }
+
+  // A player made before anyone asked for a video ([prepare]).
+  Player? _spare;
+
+  /// Makes the player the next video opens in, and its video output, ahead of time: libmpv and the output take a few
+  /// tenths of a second to start, which a video asked for would otherwise wait for. Called while the app shows what
+  /// can be played; a player that waits holds no file and plays nothing.
+  void prepare() {
+    _spareWanted = true;
+    if (_player != null || _spare != null || _inBackground || _disposed) return;
+    final player = _spare = _createPlayer();
+    preparePicture?.call(player);
+    // Its video output is made at the size of the last picture shown (1080p at first, and for a larger one, whose
+    // output is too much to keep for a player that waits): the next video is often the same size, and then finds it
+    // ready.
+    final (width, height) = _lastPicture.$1 * _lastPicture.$2 <= 1920 * 1088 ? _lastPicture : (1920, 1080);
+    _pictureSizing = sizePicture?.call(player, width, height);
+  }
+
+  (int, int) _lastPicture = (1920, 1080);
+
+  // The sizing of the waiting player's video output that [prepare] started, until a video's opening has waited for it.
+  Future<void>? _pictureSizing;
+
+  void _dropSpare() {
+    final spare = _spare;
+    _spare = null;
+    _pictureSizing?.ignore();
+    _pictureSizing = null;
+    if (spare != null) unawaited(_release((spare, null)));
+  }
+
+  // [prepare] was called: a player waits again once the app is back, and once the video on screen has gone.
+  bool _disposed = false, _spareWanted = false;
 
   // From asking for another stream until it has opened, the old one running out is not the video's end.
   bool _switching = false;
@@ -571,11 +672,14 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   }
 
   // How long the latest opening takes, for crash reports; and whether it has opened and waits for the player to show it.
+  // [_awaitingTracks]: libmpv hasn't listed the file's tracks yet. [_servedBefore]: what the proxy had handed to the
+  // player when this opening began.
   PlaybackOpenTrace? _openTrace;
-  bool _awaitingPicture = false;
+  bool _awaitingPicture = false, _awaitingTracks = false;
+  int _servedBefore = 0;
 
   void _cancelOpenTrace() {
-    _awaitingPicture = false;
+    _awaitingPicture = _awaitingTracks = false;
     _openTrace?.cancelled();
   }
 
@@ -792,10 +896,29 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   }
 
   // The codec list again, just before a file opens: once media_kit's VideoController is attached, this waits for it,
-  // so its own list can't land between this one and the decoder starting.
-  static Future<void> _keepHardwareCodecs(Player player) async {
+  // so its own list can't land between this one and the decoder starting. And whether the file starts at the exact
+  // picture ([exact]) or at the keyframe before it.
+  static Future<void> _setBeforeOpen(Player player, {required bool exact}) async {
     final native = player.platform;
-    if (native is NativePlayer) await native.setProperty('hwdec-codecs', hardwareCodecs).catchError((_) {});
+    if (native is! NativePlayer) return;
+    await native.setProperty('hwdec-codecs', hardwareCodecs).catchError((_) {});
+    await native.setProperty('hr-seek', exact ? 'yes' : 'no').catchError((_) {});
+  }
+
+  // Whether libmpv goes to the exact picture it is told to (media_kit's setting), rather than the keyframe before it;
+  // where the player said it was first, since it opened at a keyframe; and what sets it back when the player doesn't
+  // play on, as one that opened paused.
+  bool _exactSeeks = true;
+  Duration? _startedFrom;
+  Timer? _exactTimer;
+
+  void _restoreExactSeeks(Player player) {
+    _exactTimer?.cancel();
+    _exactTimer = null;
+    if (_exactSeeks) return;
+    _exactSeeks = true;
+    final native = player.platform;
+    if (native is NativePlayer) unawaited(native.setProperty('hr-seek', 'yes').catchError((Object _) {}));
   }
 
   /// Waits until the link is connected, or [limit] has passed.
@@ -943,11 +1066,21 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
       if (position > Duration.zero && identical(player, _player) && !_switching) {
         _watchPosition(position);
         _newPosition(position);
+        if (!_positionKnown) {
+          final address = _address;
+          if (address != null) proxy.playing(address);
+        }
         _positionKnown = true;
+        // Once it plays on from where it started, the player goes exactly where it is told again. (Not at its first
+        // word: libmpv says where it will start before it has gone there.)
+        if (!_exactSeeks) {
+          final from = _startedFrom ??= position;
+          if ((position - from).abs() >= const Duration(milliseconds: 300)) _restoreExactSeeks(player);
+        }
         _syncAudio(moved: true);
         if (_awaitingPicture) {
-          _awaitingPicture = false;
-          _openTrace?.opened();
+          _awaitingPicture = _awaitingTracks = false;
+          _openTrace?.opened(bytes: proxy.servedBytes - _servedBefore);
         }
       }
     }));
@@ -993,7 +1126,14 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _subscriptions.add(player.stream.tracks.listen((tracks) {
       bool any(Iterable<String> ids) => ids.any((id) => id != 'auto' && id != 'no');
       final listed = any(tracks.video.map((t) => t.id)) || any(tracks.audio.map((t) => t.id)) || any(tracks.subtitle.map((t) => t.id));
-      if (listed && identical(player, _player)) _tracks = tracks;
+      if (listed && identical(player, _player)) {
+        _tracks = tracks;
+        // libmpv has read what the file holds; its first picture is next.
+        if (_awaitingTracks && !_switching) {
+          _awaitingTracks = false;
+          _openTrace?.stage('show');
+        }
+      }
       unawaited(_applyTrackPreferences());
     }));
     _subscriptions.add(player.stream.error.listen((message) {
@@ -1868,6 +2008,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _deleteSubtitleFiles();
     notifyListeners();
     if (previous != null) await _release(previous);
+    if (_spareWanted) prepare();
   }
 
   // Whether the video was playing when the app went to the background, to carry on when it comes back.
@@ -1881,6 +2022,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     // what was playing then is still what to resume.
     if (_inBackground) return;
     _inBackground = true;
+    // A player that waits for a video goes: the app may stay away for long.
+    _dropSpare();
     // A video still opening waits, paused, for the app to come back: how long that takes isn't how long opening takes.
     _cancelOpenTrace();
     final player = _player;
@@ -1907,6 +2050,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _resumeOnReturn = false;
     final player = _player;
     _syncAudio();
+    if (_spareWanted) prepare();
     if (resume && player != null) await player.play();
   }
 
@@ -1976,6 +2120,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     _subscriptions.clear();
     final player = _player;
     final address = _address;
+    _exactTimer?.cancel();
+    _exactTimer = null;
     _player = null;
     _address = null;
     return player == null ? null : (player, address);
@@ -1992,6 +2138,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
 
   @override
   void dispose() {
+    _disposed = true;
+    _dropSpare();
     link.removeListener(_networkChanged);
     _stallTimer?.cancel();
     audio?.done(this);

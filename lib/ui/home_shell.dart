@@ -81,8 +81,13 @@ class _HomeShellState extends State<HomeShell> {
   /// Bumped when the Search tab is tapped: its field takes the keyboard.
   final ValueNotifier<int> _searchChosen = ValueNotifier(0);
 
+  // The phone's player is made ahead of a video a moment after the tabs first show (see build).
+  Timer? _prepareTimer;
+  bool _playerPrepared = false;
+
   @override
   void dispose() {
+    _prepareTimer?.cancel();
     // The tabs go (the pairing screen takes their place): so does the phone's video, while the link it plays through is
     // still there to hear where it got to.
     final hosted = _hostedPlayback;
@@ -140,6 +145,8 @@ class _HomeShellState extends State<HomeShell> {
     }
     final host = _host;
     if (host == null) return;
+    // Its player is made while the PC answers, if it wasn't before.
+    playback.prepare();
     _hostedPlayback = playback;
     await host.open(
       playback: playback,
@@ -215,6 +222,18 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
+    // A phone that plays videos itself has its player made before one is asked for (PhonePlayback.prepare): a moment
+    // after the tabs first show, so starting libmpv doesn't hold up the app's own start.
+    if (!widget.model.settings.playOnPc) {
+      if (_playerPrepared) {
+        playback?.prepare();
+      } else {
+        _prepareTimer ??= Timer(const Duration(seconds: 1), () {
+          _playerPrepared = true;
+          if (mounted && !widget.model.settings.playOnPc) playback?.prepare();
+        });
+      }
+    }
     final tabs = [
       RemoteScreen(
         link: link,

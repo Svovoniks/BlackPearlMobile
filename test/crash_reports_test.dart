@@ -270,6 +270,21 @@ void main() {
       });
     });
 
+    test('the steps of an opening are timed one after the other, until it ends', () {
+      final lines = <String>[];
+      PlaybackOpenTrace.debugLog = lines.add;
+      addTearDown(() => PlaybackOpenTrace.debugLog = null);
+      PlaybackOpenTrace.start(kind: 'video', network: 'home')
+        ..stage('ask')
+        ..stage('open')
+        ..opened(bytes: 4096)
+        ..stage('late')
+        ..failed();
+      expect(lines.map((line) => line.split(' ').first), ['opening', 'ask', 'open', 'showing']);
+      expect(lines.first, 'opening video home');
+      expect(lines.last, endsWith(' after 4096 bytes'));
+    });
+
     test('opening a video is noted with how, never what', () {
       final notes = Trail.recorded = [];
       PlaybackOpenTrace.start(kind: 'episode', network: 'away')

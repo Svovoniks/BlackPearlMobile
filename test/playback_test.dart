@@ -34,6 +34,188 @@ void main() {
     playback.dispose();
   });
 
+  group('a player made before a video is asked for', () {
+    const film = {'type': 'stream', 'id': 'film', 'kind': 'file', 'resource': 'file/film', 'length': 10};
+
+    test('is the one the next video opens in, and another waits once that video has gone', () async {
+      final pc = link();
+      final made = <_FakePlayer>[], pictures = <Player>[];
+      final playback = PhonePlayback(link: pc, createPlayer: () => (made..add(_FakePlayer())).last, preparePicture: pictures.add);
+      playback
+        ..prepare()
+        ..prepare();
+      expect(made, hasLength(1));
+      expect(pictures, made, reason: 'its video output is made with it');
+      expect(playback.player, isNull, reason: 'it shows nothing yet');
+      expect(playback.active, isFalse);
+      pc.answer = (type, fields) async => film;
+      expect(await playback.watch('film'), isTrue);
+      expect(playback.player, same(made.single));
+      expect(pictures, hasLength(1));
+      playback.prepare();
+      expect(made, hasLength(1), reason: 'the next episode opens in the player on screen');
+      await playback.stop();
+      expect(made, hasLength(2));
+      expect(made.last.disposed, isFalse);
+      playback.dispose();
+      await pumpEventQueue();
+      expect(made.last.disposed, isTrue);
+    });
+
+    test('goes while the app is away, and is made again when it is back', () async {
+      final made = <_FakePlayer>[];
+      final playback = PhonePlayback(link: link(), createPlayer: () => (made..add(_FakePlayer())).last);
+      playback.prepare();
+      await playback.background();
+      await pumpEventQueue();
+      expect(made.single.disposed, isTrue);
+      playback.prepare();
+      expect(made, hasLength(1), reason: 'none is made in the background');
+      await playback.foreground();
+      expect(made, hasLength(2));
+      playback.dispose();
+    });
+
+    test("a video opened without one has its player's video output made with the player", () async {
+      final pc = link();
+      final pictures = <Player>[];
+      final playback = PhonePlayback(link: pc, createPlayer: () => _FakePlayer(), preparePicture: pictures.add);
+      pc.answer = (type, fields) async => film;
+      await playback.watch('film');
+      expect(pictures, [playback.player]);
+      await playback.stop();
+      await pumpEventQueue();
+      expect(playback.player, isNull, reason: 'nobody asked for a player to wait');
+      playback.dispose();
+    });
+
+    test('the picture is given its size before the file opens, when the PC says it', () async {
+      final pc = link();
+      final player = _FakePlayer();
+      final sized = <(int, int, int)>[];
+      final playback = PhonePlayback(
+        link: pc,
+        createPlayer: () => player,
+        sizePicture: (given, width, height) async => sized.add((width, height, (given as _FakePlayer).opened.length)),
+      );
+      // A player that waits has its output made at the usual size, and then at the last picture's.
+      playback.prepare();
+      expect(sized, [(1920, 1080, 0)]);
+      sized.clear();
+      pc.answer = (type, fields) async => {...film, 'width': 1888, 'height': 1080};
+      await playback.watch('film');
+      expect(sized, [(1888, 1080, 0)], reason: 'before the file opened');
+      expect(player.opened, hasLength(1));
+      // Another video in the player that shows one: its output stays as it is under the picture on screen, and
+      // media_kit sizes it once the new video shows, as before.
+      pc.answer = (type, fields) async => {...film, 'id': 'other', 'width': 1280, 'height': 720};
+      await playback.watch('other');
+      expect(sized, hasLength(1));
+      expect(player.opened, hasLength(2));
+      // So does another stream of the video on screen.
+      pc.answer = (type, fields) async => {...film, 'id': 'other', 'width': 3840, 'height': 2160};
+      await playback.watch('other', quality: 'original');
+      expect(sized, hasLength(1));
+      expect(player.opened, hasLength(3));
+      await playback.stop();
+      playback.prepare();
+      expect(sized.last.$1, 1888, reason: "the next player's output is made at the last picture's size");
+      playback.dispose();
+    });
+  });
+
+  group("an opening that waits for its player's video output", () {
+    Map<String, dynamic> sizedFilm(String id) => {'type': 'stream', 'id': id, 'kind': 'file', 'resource': 'file/$id', 'length': 10, 'width': 1920, 'height': 1080};
+
+    test("a PC that doesn't say the picture's size has nothing made ahead", () async {
+      final pc = link();
+      final player = _FakePlayer();
+      var sized = 0;
+      final playback = PhonePlayback(link: pc, createPlayer: () => player, sizePicture: (_, _, _) async => sized++);
+      pc.answer = (type, fields) async => {'type': 'stream', 'id': 'film', 'kind': 'file', 'resource': 'file/film', 'length': 10};
+      expect(await playback.watch('film'), isTrue);
+      expect(sized, 0);
+      expect(player.opened, hasLength(1));
+      playback.dispose();
+    });
+
+    test('replaced by another video meanwhile, it opens nothing: the other one opens', () async {
+      final pc = link();
+      final player = _FakePlayer();
+      final made = Completer<void>();
+      final playback = PhonePlayback(link: pc, createPlayer: () => player, sizePicture: (_, _, _) => made.future);
+      pc.answer = (type, fields) async => sizedFilm(fields['id'] as String);
+      final first = playback.watch('one');
+      await pumpEventQueue();
+      expect(player.opened, isEmpty, reason: 'the output is still being made');
+      // The player is there now, so the second video opens in it, without an output to make.
+      expect(await playback.watch('two'), isTrue);
+      expect(player.opened, hasLength(1));
+      made.complete();
+      expect(await first, isFalse);
+      await pumpEventQueue();
+      expect(player.opened, hasLength(1), reason: "the first video's file is not opened after the second's");
+      expect(playback.stream?.id, 'two');
+      expect(playback.phase, PhonePlaybackPhase.playing);
+      playback.dispose();
+    });
+
+    test('stopped meanwhile, it opens nothing', () async {
+      final pc = link();
+      final player = _FakePlayer();
+      final made = Completer<void>();
+      final playback = PhonePlayback(link: pc, createPlayer: () => player, sizePicture: (_, _, _) => made.future);
+      pc.answer = (type, fields) async => sizedFilm(fields['id'] as String);
+      final opening = playback.watch('one');
+      await pumpEventQueue();
+      await playback.stop();
+      made.complete();
+      expect(await opening, isFalse);
+      expect(player.opened, isEmpty);
+      expect(playback.phase, PhonePlaybackPhase.idle);
+      expect(playback.stream, isNull);
+      playback.dispose();
+    });
+
+    test("it waits for the output a player made ahead is still being given, whatever the PC says", () async {
+      final pc = link();
+      final player = _FakePlayer();
+      final made = Completer<void>();
+      final playback = PhonePlayback(link: pc, createPlayer: () => player, sizePicture: (_, _, _) => made.future);
+      playback.prepare();
+      pc.answer = (type, fields) async => {'type': 'stream', 'id': 'film', 'kind': 'file', 'resource': 'file/film', 'length': 10};
+      final opening = playback.watch('film');
+      await pumpEventQueue();
+      expect(player.opened, isEmpty, reason: 'a file opened while the output is handed over would be sent back to 0:00');
+      made.complete();
+      expect(await opening, isTrue);
+      expect(player.opened, hasLength(1));
+      playback.dispose();
+    });
+  });
+
+  test('a video left part-way starts at the keyframe before; one from its beginning, and another stream of the video on screen, exactly', () async {
+    final pc = link();
+    final seen = <bool>[];
+    final playback = PhonePlayback(link: pc, createPlayer: () => _FakePlayer(), beforeOpen: (_, {required bool exact}) async => seen.add(exact));
+    Map<String, dynamic> film(String id, int positionMs) =>
+        {'type': 'stream', 'id': id, 'kind': 'file', 'resource': 'file/$id', 'length': 10, 'positionMs': positionMs, 'durationMs': 600000};
+    pc.answer = (type, fields) async => film('left', 60000);
+    await playback.watch('left');
+    expect(seen, [false]);
+    // Another stream of it, as for a quality picked by hand.
+    await playback.watch('left', quality: 'original');
+    expect(seen, [false, true]);
+    pc.answer = (type, fields) async => film('new', 0);
+    await playback.watch('new');
+    expect(seen, [false, true, true]);
+    // Left part-way, and played from its beginning all the same.
+    pc.answer = (type, fields) async => film('again', 60000);
+    await playback.watch('again', startAt: 0);
+    expect(seen, [false, true, true, true]);
+    playback.dispose();
+  });
+
   test('an earlier viewing stopping late leaves the next one alone', () async {
     final pc = link();
     final answers = <Completer<Map<String, dynamic>>>[];
@@ -1503,6 +1685,7 @@ class _FakePlayer extends Fake implements Player {
   @override
   Future<void> setSubtitleTrack(SubtitleTrack track) async => subtitleSet.add(track.id);
 
+  bool disposed = false;
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async => disposed = true;
 }

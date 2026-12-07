@@ -42,7 +42,14 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   phone or on the PC.
 - **Watching on the phone.** The PC sends the video over the same direct link; the phone plays it with libmpv
   (media_kit) through a small HTTP server on `127.0.0.1` that turns the player's byte ranges into reads on the link's
-  `media-v1` channel. At home the phone gets the file itself; away from home it asks for a 720p conversion by default
+  `media-v1` channel. A file opens in as few steps as the phone can manage (`lib/playback/media_proxy.dart`,
+  `file_index.dart`): the player and its video output are made before a video is asked for; the proxy reads the file's
+  start as soon as the PC has answered, and the file's index as soon as that start says where it is (the end of many
+  MKV and MP4 files); it keeps the blocks it read, so the player's jumps between the start, the index and the video
+  cost no round trip; a player that shows nothing yet has its video output made at the picture's size before the file
+  opens, when the PC says the size (BlackPearl 0.3.190 and later), so libmpv decodes the first picture once rather
+  than twice; and a video left part-way starts at the keyframe before that place, a few seconds earlier at most. At
+  home the phone gets the file itself; away from home it asks for a 720p conversion by default
   (Settings › Quality away from home; the player's tune button changes it for one video). A video that started at home
   and goes on away from it (the Wi-Fi gone, a VPN turned on) moves to that conversion, and one that keeps running out of
   data steps down a quality, unless its quality was picked by hand; the next episodes of the viewing open at it too. Away
@@ -70,8 +77,8 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   pieces (libmpv reads them to learn what it holds) and the piece just ahead, then the new one opens at that piece's
   start just before the old one gets there, with the last picture held over the player until the new one shows its
   own. A paused video and a recovery open where the video is, as before; so does a playing one whose new pieces can't
-  be read in time, or that switches to the file itself, behind the held picture. The proxy stops reading a range once
-  the player hangs up on it. Each video opens in its own shape, sideways for a wide
+  be read in time, or that switches to the file itself, behind the held picture. The proxy stops reading a range a
+  moment after the player hangs up on it. Each video opens in its own shape, sideways for a wide
   one and upright for a tall one (from the size its file gives, turned and stretched as the file says), and keeps it
   however the phone is held; Settings › Turn with the phone makes the player turn with the phone instead.
   Then a wide video held upright plays at the top of the screen, with its title, the controls and Up next under it,
@@ -166,7 +173,9 @@ the published APKs: see UPDATES.md.
 ### Crash reports
 
 Release APKs send errors, crashes and timings to Sentry, unless Settings › Send crash reports is off: app start,
-`playback.open` (from asking to play a video until the player shows it), and the link to the PC
+`playback.open` (from asking to play a video until the player shows it, with its steps as `playback.open.stage`
+spans: `ask` until the PC answers, `open` and `size` until libmpv has the address, `load` until it has read what the
+file holds, `show` until its first picture; and `bytes`, how much of the video it read by then), and the link to the PC
 (`lib/diagnostics/link_reports.dart`, PHONE-REMOTE.md "Measuring the link"). `remote.connect` times setting a link up,
 stage by stage, and `remote.link` a stretch of a link that is up (at most 10 minutes, or until it ends): round trips of
 the phone's pings, unanswered pings, bytes and reads on `media-v1`, how fast they arrived while reads were in flight,
@@ -233,6 +242,12 @@ build on the Android emulator pairs with it through the link it prints. See `too
 `--paired-pc=<JSON>` starts already paired with a real PC, for trying the Windows build against the desktop app: the
 JSON is a paired PC as the app stores it, `{"pcId":…,"name":…,"server":…,"phoneId":…,"secret":…}`, with a phone id and
 secret the PC knows (its `phoneRemotePhones` setting).
+
+`--open-log=<file>` writes the steps of each video's opening with the milliseconds since it was asked for, and the
+proxy's side of it: each request of the player for a file, when its first bytes went out, and each read of the PC's.
+With `--mpv-log`, libmpv's own log goes between them. `--vo=null` gives libmpv no video output, for an emulator whose
+GPU it can't draw with: the video then opens and plays without a picture, which is enough to time it. Without it, a
+video whose output is made before the file opens may not play at all there.
 
 `--relay-only` takes every connection to the PC through the room server's relay, for trying what the app does away from
 home (media links, conversions, shorter reads) on an emulator, which otherwise always finds a direct path to a PC on
