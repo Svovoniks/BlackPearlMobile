@@ -266,6 +266,27 @@ class LibraryPage {
   }
 }
 
+/// A show's versions, from PCs that offer `versions`: the releases its episodes come in where the PC has several files
+/// of one episode (such as `1080p` and `720p`, or `Color` and `BW`), and the one its seasons list. Empty when there is
+/// nothing to choose.
+@immutable
+class ShowVersions {
+  const ShowVersions({this.names = const [], this.chosen});
+  final List<String> names;
+  final String? chosen;
+
+  /// There are versions to choose between.
+  bool get offered => names.length > 1;
+
+  static ShowVersions fromJson(Map<String, dynamic> json) {
+    final names = json['versions'];
+    return ShowVersions(
+      names: names is List ? names.whereType<String>().where((name) => name.isNotEmpty).toList() : const [],
+      chosen: json['chosen'] is String ? json['chosen'] as String : null,
+    );
+  }
+}
+
 /// How the phone reads the video it asked to watch.
 @immutable
 class StreamInfo {

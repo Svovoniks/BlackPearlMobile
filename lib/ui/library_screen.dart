@@ -1612,16 +1612,73 @@ class _ShowScreenState extends State<ShowScreen> {
       BrowseRequest(category: LibraryCategory.all, parentId: widget.show.id, season: parent?.season),
     );
     unawaited(_listing.load());
+    _wasConnected = widget.link.status.isConnected;
+    unawaited(_loadVersions());
     widget.changed?.addListener(_reload);
+    widget.link.addListener(_linkChanged);
   }
 
-  void _reload() => unawaited(_listing.reload());
+  void _reload() => unawaited(_refresh());
+
+  Future<void> _refresh() => Future.wait([_listing.reload(), _loadVersions()]);
 
   @override
   void dispose() {
     widget.changed?.removeListener(_reload);
+    widget.link.removeListener(_linkChanged);
     _listing.dispose();
     super.dispose();
+  }
+
+  // The show's versions, on PCs that offer them: null until the PC has answered. Of the season this page lists, if any.
+  ShowVersions? _versions;
+  // Whether the link was up at its last notification, from when the page opened.
+  bool _wasConnected = false;
+
+  // The version being chosen, shown picked while the PC saves it.
+  String? _choosing;
+
+  int? get _seasonNumber => (widget.show.level == 'season' ? widget.show : widget.season)?.season;
+
+  // A page opened before the link was up, or whose request failed with it, asks again each time the link comes back.
+  void _linkChanged() {
+    final connected = widget.link.status.isConnected;
+    if (connected && !_wasConnected) unawaited(_loadVersions());
+    _wasConnected = connected;
+  }
+
+  Future<void> _loadVersions() async {
+    final link = widget.link;
+    if (!link.features.contains('versions') || !link.status.isConnected) return;
+    try {
+      final versions = ShowVersions.fromJson(await link.ask('versions', {'id': widget.show.id, 'season': ?_seasonNumber}));
+      if (mounted) setState(() => _versions = versions);
+    } on RemoteRequestException {
+      // No choice for now: the episodes list as the PC lists them.
+    }
+  }
+
+  // Picks the release the show's episodes list and play in, as the Version pills of an episode's page on the PC do.
+  Future<void> _chooseVersion(String name) async {
+    final versions = _versions;
+    if (_choosing != null || versions == null || name == versions.chosen) return;
+    setState(() => _choosing = name);
+    String? error;
+    try {
+      await widget.link.ask('choose-version', {'id': widget.show.id, 'version': name, 'season': ?_seasonNumber});
+      if (!mounted) return;
+      _versions = ShowVersions(names: versions.names, chosen: name);
+      await _refresh();
+    } on RemoteRequestException catch (e) {
+      error = e.message;
+    }
+    if (!mounted) return;
+    setState(() => _choosing = null);
+    if (error != null) {
+      ScaffoldMessenger.maybeOf(context)
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(error), duration: const Duration(seconds: 3)));
+    }
   }
 
   Future<void> _open(LibraryEntry entry) async {
@@ -1629,7 +1686,8 @@ class _ShowScreenState extends State<ShowScreen> {
       await Navigator.of(context).push(MaterialPageRoute<void>(
         builder: (_) => ShowScreen(link: widget.link, show: widget.show, season: entry, actions: widget.actions, changed: widget.changed),
       ));
-      if (mounted) unawaited(_listing.reload());
+      // A version chosen there is the whole show's.
+      if (mounted) unawaited(_refresh());
       return;
     }
     await showTitleSheet(context, link: widget.link, entry: entry, actions: widget.actions);
@@ -1730,6 +1788,7 @@ class _ShowScreenState extends State<ShowScreen> {
             );
           }
           final shown = _seasonShown;
+          final versions = _versions;
           final banner = !acquire || shown == null
               ? null
               : _missingBanner(entries: _listing.entries, onAcquire: () => unawaited(_acquire(AcquireTarget(id: shown.$2, level: 'season', season: shown.$1))));
@@ -1741,7 +1800,7 @@ class _ShowScreenState extends State<ShowScreen> {
             child: RefreshIndicator(
               color: Palette.accent,
               backgroundColor: Palette.elevated,
-              onRefresh: _listing.reload,
+              onRefresh: _refresh,
               child: ListView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 // Clear of the system's navigation buttons, which this page draws under.
@@ -1754,6 +1813,12 @@ class _ShowScreenState extends State<ShowScreen> {
                     ),
                     const SizedBox(height: 16),
                   ],
+                  if (versions != null && versions.offered)
+                    _VersionChoice(
+                      names: versions.names,
+                      picked: _choosing ?? versions.chosen,
+                      onChanged: _choosing == null && link.status.isConnected ? (name) => unawaited(_chooseVersion(name)) : null,
+                    ),
                   ?banner,
                   for (final entry in _listing.entries)
                     _EpisodeRow(
@@ -1775,6 +1840,26 @@ class _ShowScreenState extends State<ShowScreen> {
       ),
     );
   }
+}
+
+/// A show's versions side by side: the one picked is the release its seasons list and its episodes play in.
+class _VersionChoice extends StatelessWidget {
+  const _VersionChoice({required this.names, required this.picked, required this.onChanged});
+  final List<String> names;
+  final String? picked;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(0, 4, 8, 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SheetLabel('Version'),
+        SheetSegments<String>(label: 'Version', choices: [for (final name in names) (name, name)], selected: picked ?? '', onChanged: onChanged, scrolls: true),
+      ],
+    ),
+  );
 }
 
 /// A season's missing and upcoming episodes at the top of its list, with Acquire for them all. Null when it has none.
