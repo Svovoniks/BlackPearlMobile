@@ -181,4 +181,18 @@ void main() {
     expect(find.text("That version is no longer in the PC's library."), findsOneWidget);
     expect(tester.getSemantics(find.bySemanticsLabel('Version: 1080p WEB')).flagsCollection.isSelected, Tristate.isTrue);
   });
+
+  testWidgets("a version chosen on a season's page is the show's on its page too", (tester) async {
+    final standIn = TitlesStandIn(delay: Duration.zero, versions: true);
+    await _phone(tester, ShowScreen(link: standIn.link, show: TitlesStandIn.show, actions: _actions));
+    expect(tester.getSemantics(find.bySemanticsLabel('Version: 1080p WEB')).flagsCollection.isSelected, Tristate.isTrue);
+    await tester.tap(find.text('Season 1'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('720p HDTV'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Season 1'), findsOneWidget, reason: "back on the show's page");
+    expect(tester.getSemantics(find.bySemanticsLabel('Version: 720p HDTV')).flagsCollection.isSelected, Tristate.isTrue);
+  });
 }

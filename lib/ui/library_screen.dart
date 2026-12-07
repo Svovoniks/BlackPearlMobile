@@ -1651,7 +1651,8 @@ class _ShowScreenState extends State<ShowScreen> {
       final versions = ShowVersions.fromJson(await link.ask('versions', {'id': widget.show.id, 'season': ?_seasonNumber}));
       if (mounted) setState(() => _versions = versions);
     } on RemoteRequestException {
-      // No choice then: the episodes list as the PC lists them.
+      // No choice for now: the episodes list as the PC lists them, and the page asks again once the link is back.
+      _versionsAsked = false;
     }
   }
 
@@ -1663,7 +1664,8 @@ class _ShowScreenState extends State<ShowScreen> {
     String? error;
     try {
       await widget.link.ask('choose-version', {'id': widget.show.id, 'version': name, 'season': ?_seasonNumber});
-      if (mounted) _versions = ShowVersions(names: versions.names, chosen: name);
+      if (!mounted) return;
+      _versions = ShowVersions(names: versions.names, chosen: name);
       await _refresh();
     } on RemoteRequestException catch (e) {
       error = e.message;
@@ -1682,7 +1684,8 @@ class _ShowScreenState extends State<ShowScreen> {
       await Navigator.of(context).push(MaterialPageRoute<void>(
         builder: (_) => ShowScreen(link: widget.link, show: widget.show, season: entry, actions: widget.actions, changed: widget.changed),
       ));
-      if (mounted) unawaited(_listing.reload());
+      // A version chosen there is the whole show's.
+      if (mounted) unawaited(_refresh());
       return;
     }
     await showTitleSheet(context, link: widget.link, entry: entry, actions: widget.actions);
