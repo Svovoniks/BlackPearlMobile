@@ -223,4 +223,15 @@ void main() {
     expect(asked(), 2);
     expect(find.text('VERSION'), findsOneWidget);
   });
+
+  testWidgets('a page opened while the link is down asks for versions once it is up', (tester) async {
+    final standIn = TitlesStandIn(delay: Duration.zero, versions: true);
+    standIn.link.status = const LinkStatus(LinkPhase.connecting);
+    await _phone(tester, ShowScreen(link: standIn.link, show: TitlesStandIn.show, season: TitlesStandIn.season, actions: _actions));
+    expect(standIn.link.asked.where((a) => a.$1 == 'versions'), isEmpty);
+    standIn.link.status = const LinkStatus(LinkPhase.connected);
+    await tester.pumpAndSettle();
+    expect(standIn.link.asked.where((a) => a.$1 == 'versions'), hasLength(1));
+    expect(find.text('VERSION'), findsOneWidget);
+  });
 }

@@ -1612,6 +1612,7 @@ class _ShowScreenState extends State<ShowScreen> {
       BrowseRequest(category: LibraryCategory.all, parentId: widget.show.id, season: parent?.season),
     );
     unawaited(_listing.load());
+    _wasConnected = widget.link.status.isConnected;
     unawaited(_loadVersions());
     widget.changed?.addListener(_reload);
     widget.link.addListener(_linkChanged);
@@ -1631,7 +1632,8 @@ class _ShowScreenState extends State<ShowScreen> {
 
   // The show's versions, on PCs that offer them: null until the PC has answered. Of the season this page lists, if any.
   ShowVersions? _versions;
-  late bool _wasConnected = widget.link.status.isConnected;
+  // Whether the link was up at its last notification, from when the page opened.
+  bool _wasConnected = false;
 
   // The version being chosen, shown picked while the PC saves it.
   String? _choosing;
