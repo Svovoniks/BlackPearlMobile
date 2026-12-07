@@ -129,11 +129,18 @@ void main() {
     final allocate = stun(0x0003, 1);
     await send(first, allocate);
     await send(first, allocate);
+    expect((await standIn.next()).$2, allocate);
+    // The server asks for credentials; a copy of the first Allocate that crosses the 401 gets nothing more, since
+    // libjuice would take a second 401 for a failed sign-in.
+    final unauthorized = stun(0x0113, 1, 4);
+    standIn.sockets[0].add(unauthorized);
+    expect(await received.moveNext(), isTrue);
+    expect(received.current!.data, unauthorized);
+    await send(first, allocate);
     final authenticated = stun(0x0003, 1, 8);
     await send(first, authenticated);
     final data = channelData(5);
     await send(first, data);
-    expect((await standIn.next()).$2, allocate);
     expect((await standIn.next()).$2, authenticated, reason: 'the Allocate with credentials goes too, under the same id');
     final padded = (await standIn.next()).$2;
     expect(padded.length, 12, reason: 'ChannelData is padded to four bytes on the stream');
@@ -152,6 +159,7 @@ void main() {
     expect(other.$1, 2, reason: 'another libjuice socket gets a connection of its own');
     expect(other.$2, stun(0x0003, 5), reason: 'and what is neither STUN nor ChannelData is not sent');
 
+    // Had the 401 been given again for the repeat above, it would arrive here before the server's next message.
     final reply = channelData(6);
     final success = stun(0x0103, 1, 4);
     standIn.sockets[0].add([...reply, 0, 0, ...success]);

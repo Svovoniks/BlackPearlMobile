@@ -28,7 +28,7 @@ final Map<String, Future<TurnBridge?>> _bridges = {};
 
 Future<int?> _bridgePort(String host, int port, bool tls) async {
   final key = '${host.toLowerCase()}:$port:$tls';
-  final bridge = await _bridges.putIfAbsent(key, () async {
+  final starting = _bridges.putIfAbsent(key, () async {
     try {
       return await TurnBridge.start(host, port, tls: tls);
     } on Object {
@@ -36,8 +36,9 @@ Future<int?> _bridgePort(String host, int port, bool tls) async {
       return null;
     }
   });
+  final bridge = await starting;
   // A bridge that couldn't start is tried again for the next connection.
-  if (bridge == null) _bridges.remove(key);
+  if (bridge == null && _bridges[key] == starting) _bridges.remove(key);
   return bridge?.localPort;
 }
 
@@ -245,9 +246,12 @@ class TurnBridge {
   static String? _allocate(Uint8List frame) =>
       frame[0] == 0 && frame[1] == 3 ? String.fromCharCodes(Uint8List.sublistView(frame, 4, 20)) : null;
 
-  /// A STUN response's transaction id (success or error), or null for anything else.
-  static String? _response(Uint8List message) =>
-      message.length >= 20 && message[0] >> 6 == 0 && message[0] & 1 != 0 ? String.fromCharCodes(Uint8List.sublistView(message, 4, 20)) : null;
+  /// A STUN success response's transaction id, or null for anything else. Only successes are given again: libjuice takes
+  /// a second 401 for the Allocate it already sent again with credentials as a failed sign-in, and drops the relay.
+  static String? _success(Uint8List message) =>
+      message.length >= 20 && message[0] >> 6 == 0 && message[0] & 1 != 0 && message[1] & 0x10 == 0
+      ? String.fromCharCodes(Uint8List.sublistView(message, 4, 20))
+      : null;
 
   /// A datagram from libjuice as it goes on the stream, or null when it is neither a STUN message nor ChannelData.
   @visibleForTesting
@@ -295,7 +299,7 @@ class _Upstream {
   final List<Uint8List> _waiting = [];
 
   /// libjuice retransmits requests that go unanswered, as over UDP; on a stream they must be sent once, and a second
-  /// Allocate would only be refused. When the answer to one has come, a repeat of it means the answer didn't reach
+  /// Allocate would only be refused. When the server has accepted one, a repeat of it means the answer didn't reach
   /// libjuice, so it is sent to libjuice again.
   final Set<String> _requests = {};
   final Queue<String> _requestOrder = Queue();
@@ -384,7 +388,7 @@ class _Upstream {
       }
       if (buffer.length - at < padded) break;
       final message = Uint8List.sublistView(buffer, at, at + size);
-      final id = TurnBridge._response(message);
+      final id = TurnBridge._success(message);
       final request = id == null ? null : _lastRequest[id];
       if (request != null) _responses[request] = Uint8List.fromList(message);
       _bridge._sendTo(message, _address, _port);
