@@ -1631,28 +1631,28 @@ class _ShowScreenState extends State<ShowScreen> {
 
   // The show's versions, on PCs that offer them: null until the PC has answered. Of the season this page lists, if any.
   ShowVersions? _versions;
-  bool _versionsAsked = false;
+  late bool _wasConnected = widget.link.status.isConnected;
 
   // The version being chosen, shown picked while the PC saves it.
   String? _choosing;
 
   int? get _seasonNumber => (widget.show.level == 'season' ? widget.show : widget.season)?.season;
 
-  // A page opened before the link was up asks once it is.
+  // A page opened before the link was up, or whose request failed with it, asks again each time the link comes back.
   void _linkChanged() {
-    if (!_versionsAsked) unawaited(_loadVersions());
+    final connected = widget.link.status.isConnected;
+    if (connected && !_wasConnected) unawaited(_loadVersions());
+    _wasConnected = connected;
   }
 
   Future<void> _loadVersions() async {
     final link = widget.link;
     if (!link.features.contains('versions') || !link.status.isConnected) return;
-    _versionsAsked = true;
     try {
       final versions = ShowVersions.fromJson(await link.ask('versions', {'id': widget.show.id, 'season': ?_seasonNumber}));
       if (mounted) setState(() => _versions = versions);
     } on RemoteRequestException {
-      // No choice for now: the episodes list as the PC lists them, and the page asks again once the link is back.
-      _versionsAsked = false;
+      // No choice for now: the episodes list as the PC lists them.
     }
   }
 

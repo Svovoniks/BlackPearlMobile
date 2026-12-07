@@ -195,4 +195,32 @@ void main() {
     expect(find.text('Season 1'), findsOneWidget, reason: "back on the show's page");
     expect(tester.getSemantics(find.bySemanticsLabel('Version: 720p HDTV')).flagsCollection.isSelected, Tristate.isTrue);
   });
+
+  testWidgets('versions the PC refused are asked again once the link comes back, not on every update', (tester) async {
+    final standIn = TitlesStandIn(delay: Duration.zero, versions: true);
+    var refuse = true;
+    standIn.link.answer = (type, fields) async {
+      if (type == 'versions' && refuse) {
+        throw const RemoteRequestException('gone', "That show is no longer in the PC's library.");
+      }
+      return standIn.answer(type, fields);
+    };
+    await _phone(tester, ShowScreen(link: standIn.link, show: TitlesStandIn.show, season: TitlesStandIn.season, actions: _actions));
+    int asked() => standIn.link.asked.where((a) => a.$1 == 'versions').length;
+    expect(asked(), 1);
+    expect(find.text('VERSION'), findsNothing);
+    for (var i = 0; i < 5; i++) {
+      standIn.link.setState(null);
+      await tester.pumpAndSettle();
+    }
+    expect(asked(), 1, reason: "the PC's updates while connected don't ask again");
+
+    refuse = false;
+    standIn.link.status = const LinkStatus(LinkPhase.connecting);
+    await tester.pumpAndSettle();
+    standIn.link.status = const LinkStatus(LinkPhase.connected);
+    await tester.pumpAndSettle();
+    expect(asked(), 2);
+    expect(find.text('VERSION'), findsOneWidget);
+  });
 }
