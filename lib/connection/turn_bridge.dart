@@ -360,6 +360,9 @@ class _Upstream {
     }
     Trail.note('link', 'relay over TLS connected', {'ms': clock.elapsedMilliseconds});
     _socket = socket;
+    // A write that fails (Android aborts connections while the app is in the background: errno 103) is reported only
+    // through `done`, not to the listener below. Unheard, it would surface as an uncaught error.
+    unawaited(socket.done.then((_) {}, onError: (Object _) => close()));
     for (final frame in _waiting) {
       socket.add(frame);
     }
