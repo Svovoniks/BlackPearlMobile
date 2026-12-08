@@ -239,4 +239,73 @@ void main() {
     }
     expect(tries, 1);
   });
+
+  test('a write the connection aborts closes it instead of surfacing as an uncaught error', () async {
+    final aborting = <_AbortingSocket>[];
+    final bridge = await TurnBridge.start('turn.example.net', 443, connect: (host, port, timeout) async {
+      final socket = _AbortingSocket();
+      aborting.add(socket);
+      return socket;
+    });
+    addTearDown(bridge.close);
+    final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(socket.close);
+    Future<void> send(List<int> bytes) async {
+      while (socket.send(bytes, InternetAddress.loopbackIPv4, bridge.localPort) == 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+    }
+
+    await send(stun(0x0003, 20));
+    while (aborting.isEmpty || !aborting[0].written) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    // The failed write reaches `done`; were nothing listening, the test would fail on the uncaught error here.
+    aborting[0].abort();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(aborting[0].destroyed, isTrue, reason: 'the aborted connection is let go');
+    await send(stun(0x0004, 21));
+    while (aborting.length < 2 || !aborting[1].written) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(aborting, hasLength(2), reason: 'the next message opens a new connection');
+  });
+}
+
+/// A connection whose writes the operating system aborts, as Android does to an app in the background: the error
+/// reaches only `done`, as dart:io reports a failed write on a socket.
+class _AbortingSocket extends Stream<Uint8List> implements Socket {
+  final Completer<void> _done = Completer();
+  final StreamController<Uint8List> _incoming = StreamController();
+  bool written = false;
+  bool destroyed = false;
+
+  void abort() {
+    if (!_done.isCompleted) {
+      _done.completeError(const SocketException('Software caused connection abort', osError: OSError('', 103)));
+    }
+  }
+
+  @override
+  void add(List<int> data) => written = true;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  void destroy() {
+    destroyed = true;
+    unawaited(_incoming.close());
+  }
+
+  @override
+  bool setOption(SocketOption option, bool enabled) => true;
+
+  @override
+  StreamSubscription<Uint8List> listen(void Function(Uint8List)? onData,
+          {Function? onError, void Function()? onDone, bool? cancelOnError}) =>
+      _incoming.stream.listen(onData, onError: onError, onDone: onDone, cancelOnError: cancelOnError);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
