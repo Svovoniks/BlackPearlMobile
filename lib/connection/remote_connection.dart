@@ -185,7 +185,7 @@ class RemoteConnection extends RemoteLink {
   // even a return to the app or a network change, until the user asks to try again.
   bool _halted = false;
   int _failures = 0;
-  Timer? _retryTimer, _answerTimer, _helloTimer, _pairTimer, _pingTimer, _pathTimer, _linkTimer, _probeTimer;
+  Timer? _retryTimer, _answerTimer, _helloTimer, _pairTimer, _pingTimer, _socketProbeTimer, _pathTimer, _linkTimer, _probeTimer;
   // When the PC last sent anything on the link (either channel), and since when the phone's timers have run on time:
   // silence while the app was frozen in the background says nothing about the link.
   DateTime _lastHeard = DateTime.fromMillisecondsSinceEpoch(0), _awakeSince = DateTime.fromMillisecondsSinceEpoch(0);
@@ -198,7 +198,9 @@ class RemoteConnection extends RemoteLink {
   // Who the current session signs as. A session that began with a pairing code stays signed as "pair" with that code,
   // even after the PC pairs the phone.
   String _sessionPhone = '', _sessionKey = '';
-  DateTime _lastSocketMessage = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastSocketMessage = DateTime.fromMillisecondsSinceEpoch(0), _lastSocketCheck = DateTime.fromMillisecondsSinceEpoch(0);
+  // Since when the room server has said the PC is offline; null while the phone isn't waiting for it.
+  DateTime? _waitingSince;
   bool _offerSent = false, _answered = false, _rejectedHandled = false, _welcomed = false;
   final List<(String, String)> _pendingLocal = [];
   final List<(String, String?)> _pendingRemote = [];
@@ -430,6 +432,7 @@ class RemoteConnection extends RemoteLink {
     if (generation != _generation || !_running) return;
     // Every attempt starts with the room server.
     _viaLan = false;
+    _waitingSince = null;
     _setStatus(const LinkStatus(LinkPhase.connecting));
     Trail.note('link', 'connecting through the room server', {'failures': _failures});
     final Uri uri;
@@ -479,23 +482,56 @@ class RemoteConnection extends RemoteLink {
       ..onError((Object _) => _onSocketClosed(generation))
       ..onDone(() => _onSocketClosed(generation));
     if (subscription.isPaused) subscription.resume();
-    _lastSocketMessage = clock.now();
+    _lastSocketMessage = _lastSocketCheck = clock.now();
     _pingTimer?.cancel();
-    _pingTimer = Timer.periodic(pingInterval, (_) {
-      // Both answer every ping; a socket that stays silent across two of them is gone.
-      if (clock.now().difference(_lastSocketMessage) > pingInterval * 2 + const Duration(seconds: 5)) {
-        final socket = _socket;
-        _onSocketClosed(generation);
-        unawaited(socket?.close());
-        return;
-      }
+    _socketProbeTimer?.cancel();
+    _pingTimer = Timer.periodic(pingInterval, (_) => _checkSocket(generation));
+  }
+
+  // Both ends the socket can have answer every ping; one that stays silent across two of them is gone. A check that comes
+  // late means the phone slept: its timers stand still then, while the socket lives on (the system wakes the phone for the
+  // server's keep-alives, which are answered without the app). The silence says nothing, so the phone asks first.
+  void _checkSocket(int generation) {
+    final now = clock.now();
+    final late = now.difference(_lastSocketCheck) > pingInterval + const Duration(seconds: 5);
+    _lastSocketCheck = now;
+    // Already asking, and that decides.
+    if (_socketProbeTimer?.isActive ?? false) return;
+    if (late) {
+      _probeSocket(generation);
+    } else if (now.difference(_lastSocketMessage) > pingInterval * 2 + const Duration(seconds: 5)) {
+      _socketSilent(generation);
+    } else {
       _send({'type': 'ping', 'number': ++_pingNumber});
+    }
+  }
+
+  // Pings now and takes the socket as gone if nothing comes back within [linkProbeWait].
+  void _probeSocket(int generation) {
+    final sent = clock.now();
+    final heard = _lastSocketMessage;
+    _send({'type': 'ping', 'number': ++_pingNumber});
+    _socketProbeTimer = Timer(linkProbeWait, () {
+      if (_lastSocketMessage != heard) return;
+      // The phone slept through the wait too, and the answer may be waiting to be read.
+      if (clock.now().difference(sent) > linkProbeWait * 2) {
+        _probeSocket(generation);
+      } else {
+        _socketSilent(generation);
+      }
     });
+  }
+
+  void _socketSilent(int generation) {
+    final socket = _socket;
+    _onSocketClosed(generation);
+    unawaited(socket?.close());
   }
 
   /// Lets go of the signaling socket, closing it when [close].
   void _dropSocket({bool close = false}) {
     _pingTimer?.cancel();
+    _socketProbeTimer?.cancel();
     final subscription = _socketSubscription, socket = _socket;
     _socketSubscription = null;
     _socket = null;
@@ -510,6 +546,7 @@ class RemoteConnection extends RemoteLink {
   /// (A pairing session has no address: the PC hasn't said one yet.)
   Future<void> _fallBack(int generation, String message, {required String why, bool slow = false}) async {
     if (generation != _generation) return;
+    _endWait();
     if (_target.lan == null || _viaLan) {
       _fail(generation, message, why: why, slow: slow);
       return;
@@ -522,6 +559,15 @@ class RemoteConnection extends RemoteLink {
     if (generation != _generation) return;
     final adopted = await _tryLan(generation);
     if (!adopted && generation == _generation && !_viaLan) _fail(generation, message, why: why, slow: slow);
+  }
+
+  /// The phone stops waiting for an offline PC: the PC came online, or the room server's socket went. A wait that lasted
+  /// means the room server was reached and did its part, so failures from before it aren't in a row with what comes next.
+  /// One shorter than the longest backoff changes nothing: a server that drops every socket is still asked less and less.
+  void _endWait() {
+    final since = _waitingSince;
+    _waitingSince = null;
+    if (since != null && clock.now().difference(since) >= Duration(seconds: _backoffSeconds.last)) _failures = 0;
   }
 
   /// The room server says the PC is offline, which it also says of a PC that lost its internet: the home network gets a
@@ -785,11 +831,15 @@ class RemoteConnection extends RemoteLink {
         _readWelcome(message['data']);
       case 'remote-online':
         Trail.note('link', 'room server: the PC is online');
-        if (!_status.isConnected && _status.phase != LinkPhase.pairing) unawaited(_startPeer(generation));
+        if (!_status.isConnected && _status.phase != LinkPhase.pairing) {
+          _endWait();
+          unawaited(_startPeer(generation));
+        }
       case 'remote-offline':
         Trail.note('link', 'room server: the PC is offline');
         if (!_status.isConnected && _status.phase != LinkPhase.pairing) {
           unawaited(_closePeer());
+          _waitingSince ??= clock.now();
           _setStatus(const LinkStatus(LinkPhase.waitingForPc, message: "Your PC isn't online"));
           _probeWhileOffline(generation);
         }
