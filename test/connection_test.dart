@@ -375,6 +375,148 @@ void main() {
     });
   });
 
+  group('the room server socket while the PC is offline', () {
+    late List<Breadcrumb> notes;
+    setUp(() {
+      Trail.reset();
+      notes = Trail.recorded = [];
+    });
+    tearDown(Trail.reset);
+
+    List<Object?> failures() => notes.where((n) => n.message == 'failed').map((n) => n.data!['failures']).toList();
+    Iterable<Breadcrumb> problems() => notes.where((n) => n.message?.startsWith('problem: ') ?? false);
+    int pings(FakeSocket socket) => socket.sent.where((m) => m['type'] == 'ping').length;
+
+    void offline(FakeAsync async, Harness h) {
+      h.socket.receive({'type': 'remote-welcome', 'data': '{"iceServers":[]}'});
+      h.socket.receive({'type': 'remote-offline'});
+      async.flushMicrotasks();
+      expect(h.connection.status.phase, LinkPhase.waitingForPc);
+    }
+
+    Harness waiting(FakeAsync async) {
+      final h = Harness(pairedTarget);
+      h.connection.start();
+      async.flushMicrotasks();
+      offline(async, h);
+      return h;
+    }
+
+    test('is kept through a sleep that stopped the timers, when it still answers', () {
+      fakeAsync((async) {
+        final h = waiting(async);
+        for (var i = 0; i < 5; i++) {
+          // Asleep for five minutes: no timer runs, though time goes on.
+          async.elapseBlocking(const Duration(minutes: 5));
+          async.elapse(const Duration(seconds: 40));
+          expect(h.connection.status.phase, LinkPhase.waitingForPc);
+        }
+        expect(h.sockets, hasLength(1), reason: 'the phone never hung up on a socket that works');
+        expect(failures(), isEmpty);
+        // The PC coming online is heard on it.
+        h.socket.receive({'type': 'remote-online'});
+        async.flushMicrotasks();
+        expect(h.connection.status.phase, LinkPhase.linking);
+        h.connection.dispose();
+      });
+    });
+
+    test('that died during the sleep is given up 8 seconds after waking', () {
+      fakeAsync((async) {
+        final h = waiting(async);
+        final socket = h.socket..answerPings = false;
+        async.elapseBlocking(const Duration(minutes: 5));
+        async.elapse(const Duration(seconds: 7));
+        expect(pings(socket), 1, reason: 'the late check asks at once');
+        expect(socket.closed, isFalse);
+        async.elapse(const Duration(seconds: 2));
+        expect(socket.closed, isTrue);
+        async.elapse(const Duration(seconds: 2));
+        expect(h.sockets, hasLength(2));
+        h.connection.dispose();
+      });
+    });
+
+    test('is asked again when the phone slept through the wait for its answer', () {
+      fakeAsync((async) {
+        final h = waiting(async);
+        h.socket.answerPings = false;
+        async.elapseBlocking(const Duration(minutes: 5));
+        async.elapse(const Duration(seconds: 1));
+        expect(pings(h.socket), 1);
+        async.elapseBlocking(const Duration(minutes: 5));
+        h.socket.answerPings = true;
+        async.elapse(const Duration(seconds: 30));
+        expect(h.sockets, hasLength(1));
+        expect(h.connection.status.phase, LinkPhase.waitingForPc);
+        h.connection.dispose();
+      });
+    });
+
+    test('that goes silent with the phone awake is given up after two unanswered pings', () {
+      fakeAsync((async) {
+        final h = waiting(async);
+        final socket = h.socket..answerPings = false;
+        async.elapse(const Duration(seconds: 74));
+        expect(socket.closed, isFalse);
+        expect(pings(socket), 2);
+        async.elapse(const Duration(seconds: 2));
+        expect(socket.closed, isTrue);
+        h.connection.dispose();
+      });
+    });
+
+    test('that drops after a wait that lasted starts a new streak of failures', () {
+      fakeAsync((async) {
+        final h = waiting(async);
+        for (var i = 0; i < 5; i++) {
+          async.elapse(const Duration(minutes: 10));
+          h.socket.drop();
+          // The first retry comes after a second each time.
+          async.elapse(const Duration(milliseconds: 1500));
+          expect(h.sockets, hasLength(i + 2));
+          offline(async, h);
+        }
+        expect(failures(), [1, 1, 1, 1, 1]);
+        expect(problems(), isEmpty);
+        h.connection.dispose();
+      });
+    });
+
+    test('that keeps dropping soon after it opens is still a streak, asked less often and reported', () {
+      fakeAsync((async) {
+        final h = waiting(async);
+        for (final backoff in [1, 2, 4, 8]) {
+          async.elapse(const Duration(seconds: 5));
+          h.socket.drop();
+          async.elapse(Duration(seconds: backoff, milliseconds: 500));
+          offline(async, h);
+        }
+        expect(failures(), [1, 2, 3, 4]);
+        expect(problems().single.message, 'problem: room-socket-lost');
+        h.connection.dispose();
+      });
+    });
+
+    test('failures from before a wait that lasted are not in a row with a link that fails after it', () {
+      fakeAsync((async) {
+        final h = waiting(async);
+        for (final backoff in [1, 2]) {
+          h.socket.drop();
+          async.elapse(Duration(seconds: backoff, milliseconds: 500));
+          offline(async, h);
+        }
+        async.elapse(const Duration(minutes: 10));
+        h.socket.receive({'type': 'remote-online'});
+        // No answer within 20 seconds.
+        async.elapse(const Duration(seconds: 20, milliseconds: 500));
+        expect(failures(), [1, 2, 1]);
+        expect(problems(), isEmpty);
+        h.connection.dispose();
+      });
+    });
+  });
+
   test('pairs with a code, stores the result and keeps signing the session as pair', () {
     fakeAsync((async) {
       final h = Harness(LinkTarget.pairing(PairLink(pcId: pcId, code: code, server: 'https://rooms.example.com', name: 'Study')));
