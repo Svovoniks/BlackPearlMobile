@@ -6,9 +6,14 @@ import 'package:clock/clock.dart';
 import 'package:blackpearl_mobile/debug/preview.dart';
 import 'package:blackpearl_mobile/playback/phone_playback.dart';
 import 'package:blackpearl_mobile/protocol/library.dart';
+import 'package:blackpearl_mobile/ui/player_host.dart' show drainPictureUpdates;
 import 'package:fake_async/fake_async.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
+// ignore: implementation_imports
+import 'package:media_kit_video/src/video_controller/android_video_controller/real.dart' show AndroidVideoController;
+import 'package:synchronized/synchronized.dart';
 
 import 'fake_pc.dart';
 import 'fake_audio.dart';
@@ -73,6 +78,60 @@ void main() {
       expect(made, hasLength(1), reason: 'none is made in the background');
       await playback.foreground();
       expect(made, hasLength(2));
+      playback.dispose();
+    });
+
+    test('backgrounding drains running and queued surface updates before disposal and blocks later ones', () async {
+      final player = _FakePlayer();
+      final output = _Surface();
+      final created = Completer<AndroidVideoController>();
+      final playback = PhonePlayback(
+        link: link(),
+        createPlayer: () => player,
+        releasePicture: (_) => drainPictureUpdates(created.future),
+      );
+      playback.prepare();
+      await playback.background();
+      await pumpEventQueue();
+      expect(player.disposed, isFalse, reason: 'the video controller is still being created');
+      output.wid.value = 1;
+      output.wid.value = 2;
+      created.complete(output);
+      await pumpEventQueue();
+      expect(player.disposed, isFalse, reason: 'the first surface update is still using the player');
+      expect(output.params.hasListener, isFalse);
+      output.wid.value = 3;
+      output.first.complete();
+      await pumpEventQueue();
+      expect(output.started, 2, reason: 'only the two updates already scheduled should run');
+      expect(player.disposed, isFalse, reason: 'the second update is still using the player');
+      output.second.complete();
+      await pumpEventQueue();
+      expect(player.disposed, isTrue);
+      output.wid.value = 4;
+      await pumpEventQueue();
+      expect(output.started, 2);
+      await output.params.close();
+      output.wid.dispose();
+      playback.dispose();
+    });
+
+    test('stopping an open video still disposes the player if its output failed to initialize', () async {
+      final pc = link()..answer = (type, fields) async => film;
+      final player = _FakePlayer();
+      final released = <Player>[];
+      final playback = PhonePlayback(
+        link: pc,
+        createPlayer: () => player,
+        releasePicture: (p) async {
+          released.add(p);
+          throw StateError('no output');
+        },
+      );
+      await playback.watch('film');
+      await playback.stop();
+      expect(released, [player]);
+      expect(player.disposed, isTrue);
       playback.dispose();
     });
 
@@ -1614,6 +1673,27 @@ void main() {
 }
 
 // A player that opens nothing: it remembers what it was asked to open, and says it is wherever the test puts it.
+// As in media_kit_video, each surface change queues asynchronous work under the output lock.
+class _Surface extends Fake implements AndroidVideoController {
+  _Surface() {
+    wid.addListener(widListener);
+    videoParamsSubscription = params.stream.listen((_) {});
+  }
+
+  final params = StreamController<VideoParams>();
+  final first = Completer<void>(), second = Completer<void>();
+  int started = 0;
+
+  @override
+  StreamSubscription<VideoParams>? videoParamsSubscription;
+  @override
+  final wid = ValueNotifier<int?>(null);
+  @override
+  final lock = Lock();
+  @override
+  Future<void> widListener() => lock.synchronized(() => ++started == 1 ? first.future : second.future);
+}
+
 class _FakePlayer extends Fake implements Player {
   final List<Media> opened = [];
   int positionMs = 0;

@@ -96,7 +96,13 @@ Future<void> main(List<String> args) async {
     store: store,
     settings: settings,
     background: BackgroundLink.supported ? BackgroundLink() : null,
-    createPlayback: (connection) => PhonePlayback(link: connection, audio: audio, preparePicture: videoControllerFor, sizePicture: sizePictureFor),
+    createPlayback: (connection) => PhonePlayback(
+      link: connection,
+      audio: audio,
+      preparePicture: videoControllerFor,
+      sizePicture: sizePictureFor,
+      releasePicture: releasePictureFor,
+    ),
     createSound: (connection, settings, background) => PhoneSound(link: connection, settings: settings, keepAwake: background?.keepAwake, audio: audio),
     connect: (target, {onPaired, onPcName}) => RemoteConnection(
       target: target,
@@ -146,7 +152,13 @@ Future<void> _runLoopback(List<String> args) async {
     store: PairedPcStore(MemorySecretStore()),
     // On Android the background service runs too, so its notification and media controls can be tried on the stand-in PC.
     background: BackgroundLink.supported ? BackgroundLink() : null,
-    createPlayback: (connection) => PhonePlayback(link: connection, audio: audio, preparePicture: videoControllerFor, sizePicture: sizePictureFor),
+    createPlayback: (connection) => PhonePlayback(
+      link: connection,
+      audio: audio,
+      preparePicture: videoControllerFor,
+      sizePicture: sizePictureFor,
+      releasePicture: releasePictureFor,
+    ),
     connect: (target, {onPaired, onPcName}) => RemoteConnection(
       target: target,
       identity: identity,
