@@ -97,6 +97,7 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     this.audio,
     this.preparePicture,
     this.sizePicture,
+    this.releasePicture,
     @visibleForTesting Future<void> Function(Player player, {required bool exact})? beforeOpen,
   }) : _createPlayer = createPlayer ?? _defaultPlayer,
       _loadSubtitleWith = loadSubtitle,
@@ -121,6 +122,8 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   /// Makes [player]'s video output; and gives it the size of the picture it is about to show.
   final void Function(Player player)? preparePicture;
   final Future<void> Function(Player player, int width, int height)? sizePicture;
+  /// Stops surface updates and waits for those already using the player before disposing it.
+  final Future<void> Function(Player player)? releasePicture;
   late final MediaProxy proxy;
   final Player Function() _createPlayer;
 
@@ -2132,7 +2135,12 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     if (address != null) proxy.close(address);
     try {
       await MpvReads.instance.release(player);
-      await player.dispose();
+      try {
+        await releasePicture?.call(player);
+      } finally {
+        // An output that failed to initialize still has a player to free.
+        await player.dispose();
+      }
     } catch (_) {}
   }
 

@@ -7,8 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
-// The Android video output's surface and lock, to size it before a file opens ([sizePictureFor]). Written against
-// media_kit_video 2.0.1: on an upgrade, check `wid`, `rect`, `lock` and its channel's `VideoOutputManager.SetSurfaceSize`.
+// media_kit_video 2.0.1: on an upgrade, check wid, widListener, videoParamsSubscription, rect, lock and
+// VideoOutputManager.SetSurfaceSize against [sizePictureFor] and [releasePictureFor].
 // ignore: implementation_imports
 import 'package:media_kit_video/src/video_controller/android_video_controller/real.dart' show AndroidVideoController;
 
@@ -27,19 +27,42 @@ final Expando<VideoController> _controllers = Expando('video controllers');
 VideoController? videoControllerFor(Player player) =>
     debugNoPicture ? null : _controllers[player] ??= VideoController(player, configuration: VideoControllerConfiguration(vo: debugVideoOutput));
 
+/// Stop the Android surface from using a player that is about to be disposed. Only look up an existing output:
+/// creating one here would wait for another frame, possibly while the app is in the background.
+Future<void> releasePictureFor(Player player) async {
+  final controller = _controllers[player];
+  if (controller == null) return;
+  _controllers[player] = null;
+  await drainPictureUpdates(controller.platform.future);
+}
+
+@visibleForTesting
+Future<void> drainPictureUpdates(Future<PlatformVideoController> platform) async {
+  final output = await platform;
+  if (output is! AndroidVideoController) return;
+  // media_kit marks the player disposed before it removes widListener. A surface change can still be setting
+  // properties or seeking at that point. Stop both sources of work before waiting behind them on their own lock.
+  // Do this outside Player.dispose: the seek needs the player lock that dispose takes.
+  output.wid.removeListener(output.widListener);
+  await output.videoParamsSubscription?.cancel();
+  await output.lock.synchronized(() {});
+}
+
 /// Gives [player]'s video output the size of the picture it is about to show, before libmpv opens the file. media_kit
 /// sizes the output (an Android surface) itself once libmpv has shown a first picture and so knows the size; libmpv
 /// then starts the output and decodes that picture again. Asked for the same size ahead of that, through media_kit's
 /// own channel, the output is there when the file opens, and media_kit finds nothing to change. A size that turns out
 /// wrong costs what it cost before: media_kit sizes it again.
 Future<void> sizePictureFor(Player player, int width, int height) async {
-  final controller = videoControllerFor(player);
+  // An opening can still be waiting for the previous resize when the player is released.
+  final controller = _controllers[player];
   if (controller == null || width <= 0 || height <= 0) return;
   final output = await controller.platform.future;
   if (output is! AndroidVideoController) return;
   final rect = output.rect.value;
   if (rect != null && rect.width.toInt() == width && rect.height.toInt() == height) return;
   final handle = await player.handle;
+  if (_controllers[player] != controller) return;
   final ready = Completer<void>();
   void listener() {
     if (!ready.isCompleted) ready.complete();
