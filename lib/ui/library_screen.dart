@@ -20,7 +20,15 @@ import 'theme.dart';
 
 /// What the library screens do with a title: play it here, or start it on the PC.
 class LibraryActions {
-  const LibraryActions({required this.watchHere, required this.playOnPc, this.markWatched, this.hideContinue, this.openRemote, this.prefersPc});
+  const LibraryActions({
+    required this.watchHere,
+    required this.playOnPc,
+    this.markWatched,
+    this.hideContinue,
+    this.openRemote,
+    this.prefersPc,
+    this.playOnTv,
+  });
 
   /// Shows the Remote tab, from a page above the tabs; null where there is none to show.
   final VoidCallback? openRemote;
@@ -33,6 +41,8 @@ class LibraryActions {
 
   /// Starts [entry] on the PC, as part of [queue] when given; returns why it couldn't, or null.
   final Future<String?> Function(LibraryEntry entry, {bool fromStart, QueueRef? queue}) playOnPc;
+
+  final Future<String?> Function(LibraryEntry entry, {bool fromStart, QueueRef? queue})? playOnTv;
 
   /// Marks [entry] watched or unwatched on the PC: a film or an episode, or all of a show's or a season's episodes when
   /// [level] says so (`series` or `season`, with [season]). Returns why it couldn't, or null. Null where the lists can't
@@ -47,6 +57,10 @@ class LibraryActions {
   LibraryActions inQueue(QueueRef list) => LibraryActions(
     watchHere: (entry, {bool fromStart = false, QueueRef? queue}) => watchHere(entry, fromStart: fromStart, queue: queue ?? list.at(entry.index)),
     playOnPc: (entry, {bool fromStart = false, QueueRef? queue}) => playOnPc(entry, fromStart: fromStart, queue: queue ?? list.at(entry.index)),
+    playOnTv: playOnTv == null
+        ? null
+        : (entry, {bool fromStart = false, QueueRef? queue}) =>
+              playOnTv!(entry, fromStart: fromStart, queue: queue ?? list.at(entry.index)),
     markWatched: markWatched,
     hideContinue: hideContinue,
     openRemote: openRemote,
@@ -55,11 +69,12 @@ class LibraryActions {
 }
 
 /// Where a list's play button starts a video.
-enum PlayTarget { phone, pc }
+enum PlayTarget { phone, pc, tv }
 
 /// Where a play button on a list starts a video now: the place used last when the PC offers both, the one it offers
 /// otherwise, or null when it offers neither.
 PlayTarget? quickPlayTarget(RemoteLink link, LibraryActions actions) {
+  if (link.tv.active) return actions.playOnTv == null ? null : PlayTarget.tv;
   final phone = link.features.contains('watch');
   final pc = link.status.isConnected && link.canStart;
   if (phone && pc) return (actions.prefersPc?.call() ?? false) ? PlayTarget.pc : PlayTarget.phone;
@@ -76,7 +91,7 @@ Future<void> quickPlay(BuildContext context, {required RemoteLink link, required
     return;
   }
   final messenger = ScaffoldMessenger.maybeOf(context);
-  final error = await actions.playOnPc(entry);
+  final error = target == PlayTarget.tv ? await actions.playOnTv!(entry) : await actions.playOnPc(entry);
   if (error != null) {
     messenger
       ?..hideCurrentSnackBar()
@@ -194,6 +209,11 @@ Future<void> showQuickActions(BuildContext context, {required RemoteLink link, r
               ),
               if (canWatch)
                 row(Icons.phone_android_rounded, resume ? 'Resume on phone · ${formatClock(entry.positionMs)}' : 'Play on phone', () => actions.watchHere(entry)),
+              if (entry.playable && link.tv.active && actions.playOnTv != null)
+                row(Icons.tv, 'Play on ${link.tv.name}', () async {
+                  final error = await actions.playOnTv!(entry);
+                  if (error != null) say(error);
+                }),
               if (canStart)
                 row(Icons.desktop_windows_outlined, 'Play on ${link.pcName}', () async {
                   final error = await actions.playOnPc(entry);
@@ -2020,14 +2040,26 @@ class _EpisodeRow extends StatelessWidget {
                     tapArea: Pebble.fingertip,
                     enabled: onPlay != null || starting,
                     onTap: onPlay == null ? null : () => onPlay!(entry),
-                    semanticLabel: target == PlayTarget.pc ? 'Play ${entry.title} on ${link.pcName}' : 'Play ${entry.title} on this phone',
+                    semanticLabel: target == PlayTarget.tv
+                        ? 'Play ${entry.title} on ${link.tv.name}'
+                        : target == PlayTarget.pc
+                        ? 'Play ${entry.title} on ${link.pcName}'
+                        : 'Play ${entry.title} on this phone',
                     child: starting
                         ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Palette.ink))
                         : Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               const Icon(Icons.play_arrow_rounded, size: 20),
-                              Icon(target == PlayTarget.pc ? Icons.desktop_windows_outlined : Icons.phone_android_rounded, size: 13, color: Palette.muted),
+                              Icon(
+                                target == PlayTarget.tv
+                                    ? Icons.tv
+                                    : target == PlayTarget.pc
+                                    ? Icons.desktop_windows_outlined
+                                    : Icons.phone_android_rounded,
+                                size: 13,
+                                color: Palette.muted,
+                              ),
                             ],
                           ),
                   ),
@@ -2092,14 +2124,18 @@ class _TitleSheetState extends State<_TitleSheet> {
     await widget.actions.watchHere(entry, fromStart: fromStart);
   }
 
-  Future<void> _pc() async {
+  Future<void> _pc({bool tv = false, bool fromStart = false}) async {
     setState(() {
       _busy = true;
       _error = null;
     });
     // With the mark as saved from this sheet: the PC starts a title just marked watched from its start, and keeps the
     // resume point of one just marked unwatched.
-    final error = await widget.actions.playOnPc(entry.withPlayback(positionMs: entry.positionMs, watched: _watched));
+    final play = tv ? widget.actions.playOnTv! : widget.actions.playOnPc;
+    final error = await play(
+      entry.withPlayback(positionMs: entry.positionMs, watched: _watched),
+      fromStart: fromStart,
+    );
     if (!mounted) return;
     if (error == null) {
       // Closed already, when the pages under it closed for the Remote: once more would close those under them.
@@ -2224,6 +2260,17 @@ class _TitleSheetState extends State<_TitleSheet> {
             ] else if (!entry.playable)
               const Text('This title has no file to play.', style: TextStyle(color: Palette.muted))
             else ...[
+              if (link.tv.active && widget.actions.playOnTv != null) ...[
+                PebbleButton(
+                  label: '${resume ? "Resume" : "Play"} on ${link.tv.name}',
+                  icon: Icons.tv,
+                  lit: true,
+                  onTap: _busy ? null : () => _pc(tv: true),
+                ),
+                if (resume)
+                  TextButton(onPressed: _busy ? null : () => _pc(tv: true, fromStart: true), child: const Text('Start over on TV')),
+                const SizedBox(height: 10),
+              ],
               if (!canWatch)
                 const Padding(
                   padding: EdgeInsets.only(bottom: 10),

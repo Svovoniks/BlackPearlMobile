@@ -32,6 +32,12 @@ The app talks to the desktop app over the protocol in [PHONE-REMOTE.md](PHONE-RE
   room, takes it back.
   When the PC plays a video of its own library, **Watch here** moves it to the phone: the PC stops and the phone carries
   on from the same moment.
+- **Samsung TV.** With [BlackPearl for Tizen](https://github.com/Svovoniks/BlackPearlTizen) open on the same home
+  network, enable **Allow pairing and controlling TVs at home** for this phone on the PC. Choose **Play on → Pair a TV**
+  to scan or enter its code. Choose the display to start a video from the library or a queue, navigate, search, or
+  control playback from the Remote tab. **Continue on TV** pauses the phone at its current position while the TV starts.
+  The PC streams directly to the display, so playback continues if the phone disconnects. Choose the PC or **This phone**
+  to switch back. Older PC versions do not offer TV control.
 - **Library.** The PC's Home (Continue watching, the titles not started yet newest first with See all, suggestions for
   each kind, a random pick), films, shows and anime as posters, chosen with the section button at the bottom corner,
   search in a tab of its own, and a show's

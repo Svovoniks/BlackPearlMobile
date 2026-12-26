@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../connection/remote_link.dart';
 import 'pebbles.dart';
 import 'theme.dart';
+import 'tv_remote.dart';
 
 /// What the PC plays, with its play buttons, for the screens that aren't the Remote: above the tab bar on Library and
 /// Settings, and at the bottom of the pages that cover the tabs. A tap on the title opens the Remote.
@@ -15,7 +16,7 @@ class MiniRemoteBar extends StatelessWidget {
   final bool safeBottom;
 
   /// Whether there is anything to show: the PC is connected and plays a video.
-  static bool shows(RemoteLink link) => link.status.isConnected && (link.state?.media ?? false);
+  static bool shows(RemoteLink link) => link.tv.active || link.status.isConnected && (link.state?.media ?? false);
 
   /// The bar for the Scaffold of a page above the tabs, or null while there is nothing to show: the page then keeps
   /// the bottom of the screen, and its inset, to itself.
@@ -26,6 +27,38 @@ class MiniRemoteBar extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: link,
     builder: (context, _) {
+      final tv = link.tv;
+      if (tv.active) {
+        return ListenableBuilder(
+          listenable: tv,
+          builder: (context, _) => SafeArea(
+            top: false,
+            bottom: safeBottom,
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextButton(
+                    onPressed: onOpen,
+                    child: Text(
+                      '${tv.name} · ${tv.online ? tv.state['title'] ?? "Remote" : "Offline"}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+                if (tv.online && tv.state['id'] != null) ...[
+                  IconButton(onPressed: () => tvAction(context, tv, 'skip', -10000), icon: const Icon(Icons.replay_10)),
+                  IconButton(
+                    onPressed: () => tvAction(context, tv, 'toggle'),
+                    icon: Icon(tv.state['playing'] == true ? Icons.pause : Icons.play_arrow),
+                  ),
+                  IconButton(onPressed: () => tvAction(context, tv, 'skip', 10000), icon: const Icon(Icons.forward_10)),
+                ],
+              ],
+            ),
+          ),
+        );
+      }
       final state = link.state;
       if (state == null || !shows(link)) return const SizedBox.shrink();
       final can = state.canControl;

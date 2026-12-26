@@ -1972,6 +1972,27 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
     return null;
   }
 
+  // Keep the phone player until the TV confirms its first frame. A failed request leaves it resumable.
+  Future<void> continueOnTv() async {
+    final item = _stream;
+    final current = _player;
+    final target = link.tv.target?['session'];
+    if (item == null || current == null) throw const RemoteRequestException('loading', 'Wait for the video to start.');
+    if (target == null) throw const RemoteRequestException('offline', 'Open BlackPearl on the TV first.');
+    _endUpNext();
+    audio?.stayPaused(this);
+    await current.pause();
+    if (_stream != item || link.tv.target?['session'] != target) {
+      throw const RemoteRequestException('changed', 'Playback or TV changed. Try again.');
+    }
+    await link.tv.command('play', {
+      'id': item.id,
+      'positionMs': _stalledAt ?? _positionOf(current),
+      if (item.queue != null) 'queue': {'id': item.queue!.id, 'index': item.queue!.index},
+    });
+    if (_stream == item) _handedOver = true;
+  }
+
   bool _handedOver = false;
 
   /// Stops playing on the phone, saving where it got to. Call it once the player is off screen: libmpv's picture
