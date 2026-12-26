@@ -1142,6 +1142,42 @@ void main() {
     });
   });
 
+  test('Continue on TV follows the newly selected queue or show instead of the original stream queue', () async {
+    final pc = link();
+    final player = _FakePlayer()..durationMs = 600000;
+    final playback = PhonePlayback(link: pc, createPlayer: () => player);
+    addTearDown(pc.dispose);
+    addTearDown(playback.dispose);
+    pc.answer = (type, fields) async => {
+      'type': 'stream',
+      'id': 'episode',
+      'kind': 'file',
+      'resource': 'file/episode',
+      'length': 1000,
+      'durationMs': 600000,
+      'queue': {'id': 'prior', 'name': 'Previous', 'index': 3},
+    };
+    await playback.watch('episode');
+    expect(playback.followed?.id, 'prior');
+    final target = {'id': 'display', 'name': 'TV', 'session': 'current'};
+    pc.tv.targets = [target];
+    pc.tv.choose(target);
+    pc.answer = (type, fields) async => type == 'tv-command'
+        ? {'target': 'current'}
+        : {
+            'targets': [target],
+          };
+    const entries = [LibraryEntry(id: 'episode', title: 'Pilot', index: 2)];
+    playback.followList(null, entries);
+    await playback.continueOnTv();
+    playback.followList(const QueueRef(id: 'later', name: 'New'), entries);
+    await playback.continueOnTv();
+    final plays = pc.asked.where((a) => a.$1 == 'tv-command').map((a) => a.$2['value'] as Map).toList();
+    expect(plays.first.containsKey('queue'), isFalse);
+    expect(plays.last['queue'], {'id': 'later', 'index': 2});
+    await playback.stop();
+  });
+
   test('Continue on TV keeps the paused phone if startup fails and sends the actual position on retry', () async {
     final pc = link();
     final player = _FakePlayer()..durationMs = 600000;

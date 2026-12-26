@@ -5,6 +5,7 @@ import 'package:blackpearl_mobile/debug/preview.dart';
 import 'package:blackpearl_mobile/playback/phone_playback.dart';
 import 'package:blackpearl_mobile/playback/picture_in_picture.dart';
 import 'package:blackpearl_mobile/protocol/library.dart';
+import 'package:blackpearl_mobile/ui/home_shell.dart';
 import 'package:blackpearl_mobile/ui/player_host.dart';
 import 'package:blackpearl_mobile/ui/player_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -188,7 +189,7 @@ void main() {
     late PhonePlayback playback;
     late PlayerHostState host;
 
-    Future<void> pumpApp(WidgetTester tester) async {
+    Future<void> pumpApp(WidgetTester tester, {VoidCallback? openSelector}) async {
       pc = FakeRemoteLink(pcName: 'Study', status: const LinkStatus(LinkPhase.connected))..offered = const {'watch'};
       playback = PhonePlayback(link: pc, createPlayer: () => throw StateError('no player'));
       final navigator = GlobalKey<NavigatorState>();
@@ -198,7 +199,18 @@ void main() {
           navigatorKey: navigator,
           navigatorObservers: [routes],
           builder: (context, child) => PlayerHost(navigator: navigator, observer: routes, child: child!),
-          home: const Scaffold(body: Text('Library')),
+          home: Scaffold(
+            body: const Text('Library'),
+            bottomNavigationBar: openSelector == null
+                ? null
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      DisplaySelector(link: pc, playOnPc: false, onPressed: openSelector),
+                      AppTabBar(index: 0, onSelect: (_) {}),
+                    ],
+                  ),
+          ),
         ),
       );
       host = tester.state<PlayerHostState>(find.byType(PlayerHost));
@@ -231,6 +243,29 @@ void main() {
     final player = find.text('Getting the video from the PC');
     final window = find.byType(MiniPlayer);
     Iterable<String> told() => pc.told.map((t) => t.$1);
+
+    testWidgets('the minimized video clears Play on and its button still responds', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 780);
+      addTearDown(tester.view.reset);
+      var pressed = false;
+      await pumpApp(tester, openSelector: () => pressed = true);
+      pc.offered = const {'watch', 'tv-targets-v1'};
+      host.followBottomBar(pc, () => false);
+      pc.setState(null);
+      await watch(tester, 'a', _Player());
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final selector = find.byType(DisplaySelector);
+      expect(tester.getRect(selector).height, 48);
+      expect(tester.getRect(window).bottom, lessThanOrEqualTo(tester.getRect(selector).top));
+      await tester.tap(find.text('Play on · This phone'));
+      await tester.pump();
+      expect(pressed, isTrue);
+      await tester.tap(find.bySemanticsLabel('Close the video'));
+      await settle(tester);
+      playback.dispose();
+    });
 
     testWidgets('Back shrinks the player into the small window, which plays on; ✕ stops it and the PC hears it', (tester) async {
       await pumpApp(tester);

@@ -166,7 +166,9 @@ class _HomeShellState extends State<HomeShell> {
       start: start,
       pcName: link.pcName,
       settings: widget.model.settings,
-      onHandedToPc: () => _showTab(HomeShell.remoteTab),
+      onHandedToPc: () {
+        if (mounted && this.playback == playback) unawaited(_chooseDisplay('pc'));
+      },
       onClosed: () async {
         // The PC saves the last report a moment after it arrives.
         await Future<void>.delayed(const Duration(milliseconds: 600));
@@ -347,22 +349,10 @@ class _HomeShellState extends State<HomeShell> {
           children: [
             // Away from the Remote, what the PC plays keeps its play buttons within reach.
             if (_tab != HomeShell.remoteTab) MiniRemoteBar(link: link, onOpen: () => _showTab(HomeShell.remoteTab), safeBottom: false),
-            ListenableBuilder(
-              listenable: link,
-              builder: (context, _) {
-                if (!link.tv.supported && !link.tv.active) return const SizedBox.shrink();
-                return TextButton.icon(
-                  onPressed: () => chooseDisplay(context, link.tv, _chooseDisplay),
-                  icon: const Icon(Icons.tv, size: 18),
-                  label: Text(
-                    link.tv.active
-                        ? 'Play on · ${link.tv.name}'
-                        : 'Play on · ${widget.model.settings.playOnPc ? link.pcName : "This phone"}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                );
-              },
+            DisplaySelector(
+              link: link,
+              playOnPc: widget.model.settings.playOnPc,
+              onPressed: () => chooseDisplay(context, link.tv, _chooseDisplay),
             ),
             AppTabBar(
               index: _tab,
@@ -377,6 +367,31 @@ class _HomeShellState extends State<HomeShell> {
       ),
     );
   }
+}
+
+/// Keep this control and the space above it reserved for the floating player in sync.
+class DisplaySelector extends StatelessWidget {
+  const DisplaySelector({super.key, required this.link, required this.playOnPc, required this.onPressed});
+  final RemoteLink link;
+  final bool playOnPc;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: link,
+    builder: (context, _) {
+      if (!link.tv.supported && !link.tv.active) return const SizedBox.shrink();
+      final name = link.tv.active ? link.tv.name : (playOnPc ? link.pcName : 'This phone');
+      return SizedBox(
+        height: displaySelectorHeight,
+        child: TextButton.icon(
+          onPressed: onPressed,
+          icon: const Icon(Icons.tv, size: 18),
+          label: Text('Play on · $name', maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+      );
+    },
+  );
 }
 
 /// The bottom tab bar.
