@@ -1142,6 +1142,74 @@ void main() {
     });
   });
 
+  test('Continue on TV follows the newly selected queue or show instead of the original stream queue', () async {
+    final pc = link();
+    final player = _FakePlayer()..durationMs = 600000;
+    final playback = PhonePlayback(link: pc, createPlayer: () => player);
+    addTearDown(pc.dispose);
+    addTearDown(playback.dispose);
+    pc.answer = (type, fields) async => {
+      'type': 'stream',
+      'id': 'episode',
+      'kind': 'file',
+      'resource': 'file/episode',
+      'length': 1000,
+      'durationMs': 600000,
+      'queue': {'id': 'prior', 'name': 'Previous', 'index': 3},
+    };
+    await playback.watch('episode');
+    expect(playback.followed?.id, 'prior');
+    final target = {'id': 'display', 'name': 'TV', 'session': 'current'};
+    pc.tv.targets = [target];
+    pc.tv.choose(target);
+    pc.answer = (type, fields) async => type == 'tv-command'
+        ? {'target': 'current'}
+        : {
+            'targets': [target],
+          };
+    const entries = [LibraryEntry(id: 'episode', title: 'Pilot', index: 2)];
+    playback.followList(null, entries);
+    await playback.continueOnTv();
+    playback.followList(const QueueRef(id: 'later', name: 'New'), entries);
+    await playback.continueOnTv();
+    final plays = pc.asked.where((a) => a.$1 == 'tv-command').map((a) => a.$2['value'] as Map).toList();
+    expect(plays.first.containsKey('queue'), isFalse);
+    expect(plays.last['queue'], {'id': 'later', 'index': 2});
+    await playback.stop();
+  });
+
+  test('Continue on TV keeps the paused phone if startup fails and sends the actual position on retry', () async {
+    final pc = link();
+    final player = _FakePlayer()..durationMs = 600000;
+    final playback = PhonePlayback(link: pc, createPlayer: () => player);
+    addTearDown(pc.dispose);
+    addTearDown(playback.dispose);
+    pc.answer = (type, fields) async => {'type': 'stream', 'id': 'film', 'kind': 'file', 'resource': 'file/film', 'length': 1000, 'durationMs': 600000};
+    await playback.watch('film');
+    player.positionMs = 61000;
+    player.positions.add(const Duration(milliseconds: 61000));
+    await pumpEventQueue();
+    final target = {'id': 'display', 'name': 'TV', 'session': 'current'};
+    pc.tv.targets = [target];
+    pc.tv.choose(target);
+    pc.answer = (type, fields) async => throw const RemoteRequestException('tv', 'No playback');
+    await expectLater(playback.continueOnTv(), throwsA(isA<RemoteRequestException>()));
+    expect(player.playing, isFalse);
+    expect(playback.stream?.id, 'film');
+    final started = Completer<Map<String, dynamic>>();
+    pc.answer = (type, fields) async => type == 'tv-command' ? started.future : {'targets': [target]};
+    final moving = playback.continueOnTv();
+    await pumpEventQueue();
+    expect(pc.asked.last.$1, 'tv-command');
+    expect(pc.asked.last.$2['value'], {'id': 'film', 'positionMs': 61000});
+    expect(playback.active, isTrue);
+    started.complete({'target': 'current'});
+    await moving;
+    await playback.stop();
+    expect(playback.active, isFalse);
+    expect(pc.sent, isEmpty);
+  });
+
   test('Continue on PC: the stream the PC ends before it answers asks for nothing again', () async {
     final pc = link();
     final player = _FakePlayer()..durationMs = 600000;

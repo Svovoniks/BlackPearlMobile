@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import '../protocol/remote_state.dart';
 import 'media_channel.dart';
 import 'transport.dart';
+import 'tv_controller.dart';
 
 enum LinkPhase {
   /// Opening the room server connection.
@@ -58,6 +59,15 @@ class RemoteRequestException implements Exception {
 
 /// What the screens talk to: the real connection, or a stand-in for previews and tests.
 abstract class RemoteLink extends ChangeNotifier {
+  TvController? _tv;
+  TvController get tv => _tv ??= TvController(this);
+
+  @override
+  void dispose() {
+    _tv?.dispose();
+    super.dispose();
+  }
+
   String get pcName;
   LinkStatus get status;
 

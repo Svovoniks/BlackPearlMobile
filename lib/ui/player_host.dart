@@ -12,6 +12,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 // ignore: implementation_imports
 import 'package:media_kit_video/src/video_controller/android_video_controller/real.dart' show AndroidVideoController;
 
+import '../connection/remote_link.dart';
 import '../playback/phone_playback.dart';
 import '../playback/picture_in_picture.dart';
 import '../playback/video_shape.dart';
@@ -212,7 +213,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   EdgeInsets _bars = EdgeInsets.zero;
 
   // Whether the bar showing what the PC plays is at the bottom, which the window keeps above.
-  Listenable? _barSource;
+  RemoteLink? _barSource;
+  bool _selector = false;
   bool Function()? _barShows;
   bool _bar = false;
 
@@ -256,18 +258,21 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
 
   /// The window keeps above the bar that shows what the PC plays, while [shows] says it is there; [source] says when
   /// that may have changed.
-  void followBottomBar(Listenable source, bool Function() shows) {
+  void followBottomBar(RemoteLink source, bool Function() shows) {
     if (identical(source, _barSource)) return;
     _barSource?.removeListener(_barChanged);
+    _barSource?.tv.removeListener(_barChanged);
     _barSource = source..addListener(_barChanged);
+    source.tv.addListener(_barChanged);
     _barShows = shows;
     _barChanged();
   }
 
   /// The tabs that followed [source] went: no bar to keep above.
-  void stopFollowingBottomBar(Listenable source) {
+  void stopFollowingBottomBar(RemoteLink source) {
     if (!identical(source, _barSource)) return;
     source.removeListener(_barChanged);
+    source.tv.removeListener(_barChanged);
     _barSource = null;
     _barShows = null;
     _barChanged();
@@ -275,7 +280,10 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
 
   void _barChanged() {
     final bar = _barShows?.call() ?? false;
-    if (bar == _bar) return;
+    final tv = _barSource?.tv;
+    final selector = tv != null && (tv.supported || tv.active);
+    if (bar == _bar && selector == _selector) return;
+    _selector = selector;
     _bar = bar;
     if (_mini) _rebuild();
   }
@@ -283,6 +291,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
   @override
   void dispose() {
     _barSource?.removeListener(_barChanged);
+    _barSource?.tv.removeListener(_barChanged);
     WidgetsBinding.instance.removeObserver(this);
     widget.observer.popupOnTop.removeListener(_rebuild);
     _leaveMini();
@@ -594,7 +603,8 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
 
   /// Where the small window shows a video of [aspect] (width / height) on a screen of [screen], in the place it keeps to:
   /// for the player screen, which shrinks into it.
-  Rect miniRectFor(Size screen, double aspect) => miniWindowRect(screen, _bars, aspect, _place, pcBar: _bar, scale: _scale);
+  Rect miniRectFor(Size screen, double aspect) =>
+      miniWindowRect(screen, _bars, aspect, _place, pcBar: _bar, selector: _selector, scale: _scale);
 
   double get _aspect {
     final state = _session?.playback.player?.state;
@@ -694,7 +704,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
       return;
     }
     final place = miniPlaceFor(dragged, screen, _bars, velocity, wasRight: _place.right);
-    final to = miniWindowRect(screen, _bars, dragged.width / dragged.height, place, pcBar: _bar, scale: _scale);
+    final to = miniWindowRect(screen, _bars, dragged.width / dragged.height, place, pcBar: _bar, selector: _selector, scale: _scale);
     // As fast as the finger was going, within reason, and springing a little past its place before it settles.
     final thrown = Offset(velocity.dx.clamp(-6000.0, 6000.0), velocity.dy.clamp(-6000.0, 6000.0));
     _flight = (
@@ -863,6 +873,7 @@ class PlayerHostState extends State<PlayerHost> with WidgetsBindingObserver, Sin
 
 /// How far the small window keeps from the screen's edges, and above the bottom: clear of the tab bar, and of the bar
 /// showing what the PC plays when it is there.
+const double displaySelectorHeight = 48;
 const double _margin = 12, _tabBarRoom = 72, _pcBarRoom = 58, _topRoom = 56;
 
 /// Where the small window rests, as in Android's picture in picture: against the left or the right side, at a height.
@@ -890,14 +901,23 @@ double _baseWidth(Size screen) => (screen.shortestSide * 0.46).clamp(140.0, 260.
 /// [scale] times its usual size. Usually about as wide as YouTube's: under half the phone's width, a tall video narrower
 /// and as high.
 @visibleForTesting
-Rect miniWindowRect(Size screen, EdgeInsets bars, double aspect, MiniPlace place, {bool pcBar = false, double scale = 1}) {
+Rect miniWindowRect(
+  Size screen,
+  EdgeInsets bars,
+  double aspect,
+  MiniPlace place, {
+  bool pcBar = false,
+  bool selector = false,
+  double scale = 1,
+}) {
   final base = _baseWidth(screen) * scale;
   final shape = aspect.clamp(0.56, 2.4);
   final width = shape >= 1 ? base : base * 0.75 * shape;
   final height = shape >= 1 ? base / shape : base * 0.75;
   final left = place.right ? screen.width - bars.right - _margin - width : bars.left + _margin;
   final highest = bars.top + _topRoom;
-  final lowest = screen.height - bars.bottom - _tabBarRoom - (pcBar ? _pcBarRoom : 0) - _margin - height;
+  final lowest =
+      screen.height - bars.bottom - _tabBarRoom - (pcBar ? _pcBarRoom : 0) - (selector ? displaySelectorHeight : 0) - _margin - height;
   return Rect.fromLTWH(left, math.max(bars.top, place.top.clamp(highest, math.max(highest, lowest))), width, height);
 }
 

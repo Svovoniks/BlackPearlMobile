@@ -16,6 +16,7 @@ import 'remote_screen.dart';
 import 'search_screen.dart';
 import 'settings_screen.dart';
 import 'theme.dart';
+import 'tv_remote.dart';
 
 /// The app once a PC is chosen: Remote, Library, Search and Settings tabs.
 class HomeShell extends StatefulWidget {
@@ -75,6 +76,15 @@ class _HomeShellState extends State<HomeShell> {
   /// Bumped when the phone's player closes or the PC starts a title, so the Library shows the new resume points.
   final ValueNotifier<int> _playbackChanged = ValueNotifier(0);
 
+  // Keep the same notifier for open library, queue and search pages across PC switches.
+  void _tvPlaybackChanged() => _playbackChanged.value++;
+
+  @override
+  void initState() {
+    super.initState();
+    link.tv.libraryChanges.addListener(_tvPlaybackChanged);
+  }
+
   /// Bumped when the Library tab is tapped while it shows: its list goes back to the top.
   final ValueNotifier<int> _libraryTop = ValueNotifier(0);
 
@@ -93,6 +103,7 @@ class _HomeShellState extends State<HomeShell> {
     final hosted = _hostedPlayback;
     if (hosted != null && identical(_host?.playback, hosted)) unawaited(_host?.close());
     _host?.stopFollowingBottomBar(link);
+    link.tv.libraryChanges.removeListener(_tvPlaybackChanged);
     _playbackChanged.dispose();
     _libraryTop.dispose();
     _searchChosen.dispose();
@@ -127,6 +138,8 @@ class _HomeShellState extends State<HomeShell> {
     super.didUpdateWidget(oldWidget);
     // Another PC: the video of the last one went with its link.
     if (!identical(oldWidget.connection, widget.connection)) {
+      oldWidget.connection.tv.libraryChanges.removeListener(_tvPlaybackChanged);
+      link.tv.libraryChanges.addListener(_tvPlaybackChanged);
       _host?.stopFollowingBottomBar(oldWidget.connection);
       _host?.followBottomBar(link, () => MiniRemoteBar.shows(link));
     }
@@ -153,7 +166,9 @@ class _HomeShellState extends State<HomeShell> {
       start: start,
       pcName: link.pcName,
       settings: widget.model.settings,
-      onHandedToPc: () => _showTab(HomeShell.remoteTab),
+      onHandedToPc: () {
+        if (mounted && this.playback == playback) unawaited(_chooseDisplay('pc'));
+      },
       onClosed: () async {
         // The PC saves the last report a moment after it arrives.
         await Future<void>.delayed(const Duration(milliseconds: 600));
@@ -162,15 +177,71 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
+  Future<void> _chooseDisplay(String id) async {
+    final source = link;
+    final tv = source.tv;
+    if (id == 'pc' || id == 'phone') {
+      tv.choose(null);
+      await widget.model.settings.setPlayOnPc(id == 'pc');
+    } else {
+      final target = tv.targets.where((item) => item['id'] == id).firstOrNull;
+      if (target == null) return;
+      tv.choose(target);
+    }
+    if (!mounted || link != source) return;
+    widget.model.tvTargetChanged();
+    _playbackChanged.value++;
+    if (_tab == HomeShell.remoteTab) {
+      setState(() {});
+    } else {
+      _showTab(HomeShell.remoteTab);
+    }
+  }
+
+  Future<void> _handoff() async {
+    final source = link;
+    final item = playback?.stream;
+    try {
+      await playback?.continueOnTv();
+      if (mounted && link == source && playback?.stream == item) await _host?.close();
+    } catch (e) {
+      if (mounted) _say(e.toString());
+    }
+  }
+
   late final LibraryActions _actions = LibraryActions(
+    playOnTv: (entry, {bool fromStart = false, QueueRef? queue}) async {
+      final source = link;
+      if (!source.tv.active) return 'Choose a TV first.';
+      try {
+        await source.tv.playTitle(entry.id, fromStart: fromStart, queue: queue);
+      } catch (e) {
+        return e.toString();
+      }
+      if (mounted && link == source && source.tv.active) {
+        await _host?.close();
+        if (!mounted || link != source) return null;
+        _showRemote();
+        _playbackChanged.value++;
+      }
+      return null;
+    },
     openRemote: _showRemote,
     // Where a video was started last is where the play buttons on lists start the next one.
     prefersPc: () => widget.model.settings.playOnPc,
     watchHere: (entry, {bool fromStart = false, QueueRef? queue}) {
+      if (link.tv.active) {
+        link.tv.choose(null);
+        widget.model.tvTargetChanged();
+      }
       unawaited(widget.model.settings.setPlayOnPc(false));
       return _openPlayer((playback) => playback.watch(entry.id, startAt: fromStart ? 0 : null, queue: queue));
     },
     playOnPc: (entry, {bool fromStart = false, QueueRef? queue}) async {
+      if (link.tv.active) {
+        link.tv.choose(null);
+        widget.model.tvTargetChanged();
+      }
       unawaited(widget.model.settings.setPlayOnPc(true));
       // The PC plays it now: the phone's video, in its small window, stops.
       await _host?.close();
@@ -234,19 +305,28 @@ class _HomeShellState extends State<HomeShell> {
         });
       }
     }
+    final localPlayer = playback;
+    Widget tvRemote() => TvRemote(
+      tv: link.tv,
+      openLibrary: () => _showTab(HomeShell.libraryTab),
+      handoff: localPlayer?.stream != null ? _handoff : null,
+    );
     final tabs = [
-      RemoteScreen(
-        link: link,
-        sound: widget.model.sound,
-        onChoosePc: widget.onChoosePc,
-        onPairAgain: widget.onPairAgain,
-        onWatchHere: playback == null ? null : (id) => _openPlayer((playback) => playback.watch(id, takeOver: true)),
-        onBrowseLibrary: () => _showTab(HomeShell.libraryTab),
-        // From the screen that says nothing is playing: the title starts on the PC, and the Remote stays in front.
-        onPlayOnPc: (entry) => _actions.playOnPc(entry),
-        changed: _playbackChanged,
-        active: _tab == HomeShell.remoteTab,
-      ),
+      if (link.tv.active)
+        localPlayer == null ? tvRemote() : ListenableBuilder(listenable: localPlayer, builder: (_, _) => tvRemote())
+      else
+        RemoteScreen(
+          link: link,
+          sound: widget.model.sound,
+          onChoosePc: widget.onChoosePc,
+          onPairAgain: widget.onPairAgain,
+          onWatchHere: playback == null ? null : (id) => _openPlayer((playback) => playback.watch(id, takeOver: true)),
+          onBrowseLibrary: () => _showTab(HomeShell.libraryTab),
+          // From the screen that says nothing is playing: the title starts on the PC, and the Remote stays in front.
+          onPlayOnPc: (entry) => _actions.playOnPc(entry),
+          changed: _playbackChanged,
+          active: _tab == HomeShell.remoteTab,
+        ),
       LibraryScreen(
         link: link,
         actions: _actions,
@@ -269,6 +349,11 @@ class _HomeShellState extends State<HomeShell> {
           children: [
             // Away from the Remote, what the PC plays keeps its play buttons within reach.
             if (_tab != HomeShell.remoteTab) MiniRemoteBar(link: link, onOpen: () => _showTab(HomeShell.remoteTab), safeBottom: false),
+            DisplaySelector(
+              link: link,
+              playOnPc: widget.model.settings.playOnPc,
+              onPressed: () => chooseDisplay(context, link.tv, _chooseDisplay),
+            ),
             AppTabBar(
               index: _tab,
               onSelect: (index) {
@@ -282,6 +367,31 @@ class _HomeShellState extends State<HomeShell> {
       ),
     );
   }
+}
+
+/// Keep this control and the space above it reserved for the floating player in sync.
+class DisplaySelector extends StatelessWidget {
+  const DisplaySelector({super.key, required this.link, required this.playOnPc, required this.onPressed});
+  final RemoteLink link;
+  final bool playOnPc;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: link,
+    builder: (context, _) {
+      if (!link.tv.supported && !link.tv.active) return const SizedBox.shrink();
+      final name = link.tv.active ? link.tv.name : (playOnPc ? link.pcName : 'This phone');
+      return SizedBox(
+        height: displaySelectorHeight,
+        child: TextButton.icon(
+          onPressed: onPressed,
+          icon: const Icon(Icons.tv, size: 18),
+          label: Text('Play on · $name', maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+      );
+    },
+  );
 }
 
 /// The bottom tab bar.

@@ -337,7 +337,9 @@ class AppModel extends ChangeNotifier {
     final String text;
     bool? playing;
     NowPlaying? media;
-    if (status.isConnected) {
+    if (connection.tv.active) {
+      text = 'TV remote · ${connection.tv.name}';
+    } else if (status.isConnected) {
       final listening = _sound?.on ?? false;
       if (state != null && state.media && listening) {
         text = '${state.title.isEmpty ? 'Video' : state.title} · sound on this phone';
@@ -376,7 +378,16 @@ class AppModel extends ChangeNotifier {
     }));
   }
 
+  void tvTargetChanged() {
+    _volumeWaiting = null;
+    _volumeTimer?.cancel();
+    _volumeTimer = null;
+    _syncBackground();
+    notifyListeners();
+  }
+
   void _backgroundAction(String action, [int? value]) {
+    if (_linkKept?.tv.active == true && action != 'disconnect') return;
     switch (action) {
       case 'toggle' || 'play' || 'pause' || 'next' || 'previous':
         // The PC the notification names: during a pairing attempt, the one kept for it.

@@ -532,12 +532,12 @@ class _QueueScreenState extends State<QueueScreen> {
 
   Future<void> _playHere(LibraryEntry entry) => _actions.watchHere(entry);
 
-  Future<void> _playOnPc(LibraryEntry entry) async {
+  Future<void> _playOnPc(LibraryEntry entry, {bool tv = false}) async {
     setState(() {
       _busy = true;
       _error = null;
     });
-    final error = await _actions.playOnPc(entry);
+    final error = tv ? await _actions.playOnTv!(entry) : await _actions.playOnPc(entry);
     if (!mounted) return;
     setState(() {
       _busy = false;
@@ -611,6 +611,13 @@ class _QueueScreenState extends State<QueueScreen> {
                             style: const TextStyle(fontSize: 13.5, color: Palette.muted),
                           ),
                           const SizedBox(height: 10),
+                          if (link.tv.active && _actions.playOnTv != null)
+                            PebbleButton(
+                              label: 'Play on ${link.tv.name}',
+                              icon: Icons.tv,
+                              lit: true,
+                              onTap: _busy ? null : () => _playOnPc(next, tv: true),
+                            ),
                           Row(
                             children: [
                               if (canWatch) ...[

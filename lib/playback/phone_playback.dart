@@ -1366,8 +1366,15 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
   void followList(QueueRef? queue, List<LibraryEntry> entries) {
     final stream = _stream;
     if (stream == null) return;
-    _followed = queue;
-    _listSteps = stepsIn(entries, stream.id, queue == null ? null : (queue.id == stream.queue?.id ? stream.queue?.index : null), inQueue: queue != null);
+    // A queue may repeat a video. Preserve its position only when it still names this video in the selected list.
+    final prior = queue != null && queue.id == stream.queue?.id ? stream.queue?.index : null;
+    final place = queue == null
+        ? null
+        : prior != null && entries.any((e) => e.id == stream.id && e.index == prior)
+        ? prior
+        : entries.where((e) => e.id == stream.id).firstOrNull?.index;
+    _followed = queue?.at(place);
+    _listSteps = stepsIn(entries, stream.id, place, inQueue: queue != null);
     _ensureShuffleList();
     notifyListeners();
   }
@@ -1970,6 +1977,27 @@ class PhonePlayback extends ChangeNotifier implements AudioUser {
       return e.message;
     }
     return null;
+  }
+
+  // Keep the phone player until the TV confirms its first frame. A failed request leaves it resumable.
+  Future<void> continueOnTv() async {
+    final item = _stream;
+    final current = _player;
+    final target = link.tv.target?['session'];
+    if (item == null || current == null) throw const RemoteRequestException('loading', 'Wait for the video to start.');
+    if (target == null) throw const RemoteRequestException('offline', 'Open BlackPearl on the TV first.');
+    _endUpNext();
+    audio?.stayPaused(this);
+    await current.pause();
+    if (_stream != item || link.tv.target?['session'] != target) {
+      throw const RemoteRequestException('changed', 'Playback or TV changed. Try again.');
+    }
+    await link.tv.command('play', {
+      'id': item.id,
+      'positionMs': _stalledAt ?? _positionOf(current),
+      if (_followed case final queue?) 'queue': {'id': queue.id, 'index': queue.index},
+    });
+    if (_stream == item) _handedOver = true;
   }
 
   bool _handedOver = false;
